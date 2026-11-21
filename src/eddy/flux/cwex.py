@@ -15,8 +15,8 @@ import warnings
 from typing import Literal, Iterator
 
 from eddy.util import smallest_file, var_metadata, average_over_time, standardise_df
-from eddy.wind import WindProfile, get_profile
-from eddy.wind.data import get_dataset, DATASETS
+from eddy.wind import WindProfile, get_profile, anchored_direction
+from eddy.wind.data import get_dataset, wind_at_points, DATASETS, ERA5
 from eddy.flux._flux import CovarianceAccumulator, WakeCandidates, in_wake, wake_half_angle
 from eddy.flux.data import FLUX_DIR
 
@@ -89,6 +89,8 @@ class CWEX:
         Estimated wind direction and speed at a turbine, from the towers or from reanalysis.
     wake_candidates(turbine, ...)
         Periods in which towers may lie in a turbine wake, as a `WakeCandidates` mask.
+    download_reanalysis(dataset, ...)
+        Download the reanalysis wind at the turbines and towers for the whole experiment.
     plot_windrose(station, ...)
         Plot a windrose for a given station.
     plot_wake_candidates(station, ...)
@@ -1304,7 +1306,10 @@ class CWEX:
             wake_width_deg: float = 5.0,
             wake_model: Literal['frustum', 'wedge'] = 'frustum',
             max_distance_m: float|None = None,
-            direction_source: str = 'weather-vane',
+            direction_source: str = 'tower',
+            instrument: Literal['weather-vane', 'sonic-anemometer'] = 'weather-vane',
+            anchor_to_tower: bool = False,
+            reanalysis_height_m: float|None = None,
             detection_averaging: str|np.timedelta64 = '30m',
             speed_lower_bound: float|None = None,
             speed_upper_bound: float|None = None,
@@ -1315,7 +1320,8 @@ class CWEX:
         Periods in which towers may lie in the wake of a turbine.
 
         A tower is a candidate in an averaging bin when, for the mean wind direction, it lies inside
-        the wake of a turbine, and the mean speed lies within any bounds given. Bins with no wind data
+        the wake of a turbine, and the mean speed lies within any bounds given. The wind is either
+        observed at each tower, or estimated at each turbine from a reanalysis. Bins with no wind data
         are not candidates. See `plot_wake_geometry` to view the wakes on a map.
 
         Parameters
@@ -1334,71 +1340,99 @@ class CWEX:
         max_distance_m : float or None, optional
             If given, turbines farther than this from a tower are ignored for that tower.
         direction_source : str, optional
-            The wind measurement used for detection: 'weather-vane' (default, 10 m) or
-            'sonic-anemometer' (4.5 m). Accepts 'vane' and 'sonic' as shorthand. Reanalysis
-            datasets are not yet supported.
+            Where the wind comes from. 'tower' (default) uses the wind observed at each tower by
+            `instrument`. A reanalysis dataset accepted by `eddy.wind.data.get_dataset` (e.g. 'wtk',
+            'era5') uses the wind at each turbine at `reanalysis_height_m`; its files must already be
+            downloaded, see `download_reanalysis`.
+        instrument : {'weather-vane', 'sonic-anemometer'}, optional
+            The tower instrument for the observed wind: 'weather-vane' (default, 10 m) or
+            'sonic-anemometer' (4.5 m). Accepts 'vane' and 'sonic' as shorthand.
+        anchor_to_tower : bool, optional
+            Only with a reanalysis `direction_source`. If True, each turbine's direction is the
+            direction observed at the nearest tower with data, shifted by the reanalysis change in
+            direction from that tower to the turbine (see `eddy.wind.anchored_direction`), which
+            cancels a constant reanalysis bias. Defaults to False.
+        reanalysis_height_m : float or None, optional
+            Height of the reanalysis wind in metres. Defaults to `turbine_hub_height_m`.
         detection_averaging : str or np.timedelta64, optional
             The averaging bin length for detection. Defaults to '30m'.
         speed_lower_bound, speed_upper_bound : float or None, optional
-            Bounds on the mean wind speed at the instrument's height, in m/s. Defaults to None.
+            Bounds on the mean wind speed in m/s: at the instrument's height for 'tower', or the
+            reanalysis speed at each turbine otherwise. Defaults to None.
         t_min, t_max : np.datetime64 or None, optional
             The window to detect over. If None (default), the start or end of the experiment.
 
         Returns
         -------
         WakeCandidates
-            The candidate mask on the averaging bins, with the direction and speed used.
-
-        Raises
-        ------
-        NotImplementedError
-            If `direction_source` is a reanalysis dataset.
+            The candidate mask on the averaging bins, with the observed wind at each station and, for a
+            reanalysis source, the wind estimated at each turbine.
         '''
         turbines = self._resolve_turbines(turbine)
 
         source = direction_source.lower().replace('_', '-').replace(' ', '-')
-        if source in DATASETS:
-            raise NotImplementedError(f"direction_source='{direction_source}' is not yet supported. Use 'weather-vane' or 'sonic-anemometer'.")
-        if source not in self._instrument_aliases:
-            raise ValueError(f"Invalid direction_source '{direction_source}'. Must be one of {list(self._instrument_aliases)}.")
-        source = self._instrument_aliases[source]
-        u_var, v_var = ('U_10m', 'V_10m') if source == 'weather-vane' else ('u_4_5m', 'v_4_5m')
+        if source != 'tower':
+            try:
+                get_dataset(source)
+            except ValueError:
+                raise ValueError(
+                    f"Invalid direction_source '{direction_source}'. Must be 'tower' or a reanalysis "
+                    f"dataset, one of {sorted(DATASETS)} or a WIND Toolkit region such as 'wtk-conus'."
+                ) from None
+        elif anchor_to_tower:
+            raise ValueError("anchor_to_tower needs a reanalysis direction_source.")
+
+        instrument_key = instrument.lower().replace('_', '-').replace(' ', '-')
+        if instrument_key not in self._instrument_aliases:
+            raise ValueError(f"Invalid instrument '{instrument}'. Must be one of {list(self._instrument_aliases)}.")
+        instrument = self._instrument_aliases[instrument_key]
+        u_var, v_var = ('U_10m', 'V_10m') if instrument == 'weather-vane' else ('u_4_5m', 'v_4_5m')
 
         if wake_width_deg <= 0:
             raise ValueError(f"wake_width_deg must be positive, got {wake_width_deg}.")
         rotor_diameter_m = self._wake_rotor_diameter(wake_model)
+        height = self.turbine_hub_height_m if reanalysis_height_m is None else float(reanalysis_height_m)
 
         times, east, north = self._binned_components(
-            u_var, v_var, station=station, t_min=t_min, t_max=t_max, time_averaging=detection_averaging
+            u_var, v_var, station='all', t_min=t_min, t_max=t_max, time_averaging=detection_averaging
         )
+        observed_direction = np.degrees(np.arctan2(-east, -north)) % 360
+        observed_speed = np.hypot(east, north)
+
         index = self._station_index(station)
-        if not isinstance(index, slice):
-            east, north = east[:, None], north[:, None]
-        stations = self.stations[index] if isinstance(index, slice) else (self.stations[index],)
+        selected = np.arange(self.n_stations)[index] if isinstance(index, slice) else np.array([index])
+        stations = tuple(self.stations[j] for j in selected)
+        direction, speed = observed_direction[:, selected], observed_speed[:, selected]
 
-        direction = np.degrees(np.arctan2(-east, -north)) % 360
-        speed = np.hypot(east, north)
+        turbine_direction = turbine_speed = None
+        if source != 'tower':
+            turbine_direction, turbine_speed = self._turbine_reanalysis_wind(
+                source, turbines, times, detection_averaging, height,
+                observed_direction=observed_direction if anchor_to_tower else None
+            )
 
-        allowed = np.ones(direction.shape, dtype=bool)
+        test_speed = speed[..., None] if turbine_speed is None else turbine_speed[:, None, :]
+        allowed = np.ones(test_speed.shape, dtype=bool)
         if speed_lower_bound is not None:
-            allowed &= speed >= speed_lower_bound
+            allowed &= test_speed >= speed_lower_bound
         if speed_upper_bound is not None:
-            allowed &= speed <= speed_upper_bound
+            allowed &= test_speed <= speed_upper_bound
 
         by_turbine = np.zeros(direction.shape + (len(turbines),), dtype=bool)
         for k, name in enumerate(turbines):
             unit, distances = self._tower_offsets(name)
-            bearing = (np.degrees(np.arctan2(unit[:, 0], unit[:, 1])) % 360)[index]
-            near = np.ones(len(stations), dtype=bool) if max_distance_m is None else np.atleast_1d(distances[index] <= max_distance_m)
+            bearing = (np.degrees(np.arctan2(unit[:, 0], unit[:, 1])) % 360)[selected]
+            near = np.ones(len(stations), dtype=bool) if max_distance_m is None else distances[selected] <= max_distance_m
+            test_direction = direction if turbine_direction is None else turbine_direction[:, k, None]
             by_turbine[..., k] = in_wake(
-                direction, np.atleast_1d(bearing), wake_width_deg,
-                distance_m=np.atleast_1d(distances[index]), rotor_diameter_m=rotor_diameter_m
-            ) & allowed & near
+                test_direction, bearing, wake_width_deg,
+                distance_m=distances[selected], rotor_diameter_m=rotor_diameter_m
+            ) & allowed[..., 0 if turbine_speed is None else k] & near
 
         return WakeCandidates(
             times=times,
             period=pd.Timedelta(detection_averaging).to_timedelta64().astype('timedelta64[ns]'),
-            stations=tuple(stations),
+            stations=stations,
             turbines=tuple(turbines),
             by_turbine=by_turbine,
             direction=direction,
@@ -1406,10 +1440,101 @@ class CWEX:
             criteria={
                 'wake_width_deg': wake_width_deg, 'wake_model': wake_model.lower(),
                 'rotor_diameter_m': rotor_diameter_m, 'max_distance_m': max_distance_m,
-                'direction_source': source, 'detection_averaging': detection_averaging,
+                'direction_source': source, 'instrument': instrument,
+                'anchor_to_tower': anchor_to_tower,
+                'reanalysis_height_m': None if source == 'tower' else height,
+                'detection_averaging': detection_averaging,
                 'speed_lower_bound': speed_lower_bound, 'speed_upper_bound': speed_upper_bound,
-            }
+            },
+            turbine_direction=turbine_direction,
+            turbine_speed=turbine_speed,
         )
+
+    def _turbine_reanalysis_wind(
+            self, dataset: str, turbines: list[str], times: np.ndarray,
+            period: str|np.timedelta64, height: float, *,
+            observed_direction: np.ndarray|None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        '''
+        Reanalysis wind direction and speed at each turbine on the detection bins, each of shape
+        (n_bins, n_turbines). With `observed_direction` (n_bins, n_stations), each turbine's direction
+        is anchored to the nearest tower with an observation and a reanalysis value in that bin.
+        '''
+        turbine_points = self.turbines.to_crs('EPSG:4326').loc[turbines, 'geometry']
+        direction, speed = wind_at_points(
+            dataset, turbine_points.y.to_numpy(), turbine_points.x.to_numpy(), times,
+            period=period, height=height
+        )
+        if observed_direction is None:
+            return direction, speed
+
+        tower_points = self.towers.to_crs('EPSG:4326').reindex(list(self.stations)).geometry
+        tower_direction, _ = wind_at_points(
+            dataset, tower_points.y.to_numpy(), tower_points.x.to_numpy(), times,
+            period=period, height=height
+        )
+        usable = np.isfinite(observed_direction) & np.isfinite(tower_direction)
+
+        anchored = np.full_like(direction, np.nan)
+        for k, name in enumerate(turbines):
+            _, distances = self._tower_offsets(name)
+            order = np.argsort(distances)
+            first_usable = np.argmax(usable[:, order], axis=1)
+            anchor = order[first_usable]
+            rows = np.arange(len(times))
+            has_anchor = usable[rows, anchor]
+            anchored[:, k] = np.where(
+                has_anchor,
+                anchored_direction(observed_direction[rows, anchor], tower_direction[rows, anchor], direction[:, k]),
+                np.nan
+            )
+        return anchored, speed
+
+    def download_reanalysis(
+            self,
+            dataset: str,
+            *,
+            include_towers: bool = True,
+            height: float|None = None,
+            force: bool = False
+    ) -> list[pathlib.Path]:
+        '''
+        Download the reanalysis wind needed by `wake_candidates` for the whole experiment.
+
+        Requires the dataset's credentials; see the dataset's class in `eddy.wind.data`.
+
+        Parameters
+        ----------
+        dataset : str
+            A reanalysis dataset accepted by `eddy.wind.data.get_dataset`, e.g. 'wtk' or 'era5'.
+        include_towers : bool, optional
+            If True (default), also download at the towers, as needed for `anchor_to_tower`.
+        height : float or None, optional
+            Height in metres. Defaults to `turbine_hub_height_m`. ERA5 always provides 10 m and 100 m.
+        force : bool, optional
+            Download again even if the data is stored. Defaults to False.
+
+        Returns
+        -------
+        list of pathlib.Path
+            The stored files.
+        '''
+        product = get_dataset(dataset)
+        height = self.turbine_hub_height_m if height is None else float(height)
+
+        points = [self.turbines.to_crs('EPSG:4326').geometry]
+        if include_towers:
+            points.append(self.towers.to_crs('EPSG:4326').geometry)
+        points = pd.concat(points)
+        window = dict(t_min=self.start_time, t_max=self.end_time)
+
+        if isinstance(product, ERA5):
+            return [product.download(lat=float(points.y.mean()), lon=float(points.x.mean()), force=force, **window)]
+
+        paths = []
+        for point in points:
+            paths.extend(product.download(lat=float(point.y), lon=float(point.x), height=height, force=force, **window))
+        return paths
 
     def _wake_rotor_diameter(self, wake_model: str) -> float|None:
         '''The rotor diameter `in_wake` needs for a wake model: the turbines' for 'frustum', None for 'wedge'.'''
@@ -1842,6 +1967,7 @@ class CWEX:
             station: int|str,
             *,
             wake_candidates: WakeCandidates|None = None,
+            turbine: str|None = None,
             t_min: np.datetime64|None = None,
             t_max: np.datetime64|None = None,
             speed_bins: np.ndarray|None = None,
@@ -1863,6 +1989,8 @@ class CWEX:
         A sector holds the wind directions that put the station inside that turbine's wake, so its
         width depends on the wake model and, for 'frustum', on the station's distance from the turbine.
         Points are the averaging bins used for detection, so every candidate lies inside a sector.
+        For candidates detected from a reanalysis, points are the wind estimated at `turbine`, with that
+        turbine's sector only.
 
         Parameters
         ----------
@@ -1871,6 +1999,9 @@ class CWEX:
         wake_candidates : WakeCandidates or None, optional
             The candidates to draw. Must cover `station`. If None (default), `wake_candidates()`
             is run with its defaults for this station over `t_min`/`t_max`.
+        turbine : str or None, optional
+            The turbine whose estimated wind to plot, for candidates detected from a reanalysis.
+            Required there unless the candidates hold a single turbine. Ignored otherwise.
         t_min, t_max : np.datetime64 or None, optional
             The window to detect over when `wake_candidates` is None. Ignored otherwise.
         speed_bins : np.ndarray or None, optional
@@ -1907,7 +2038,22 @@ class CWEX:
         )
 
         i = wake.stations.index(label)
-        direction, speed, candidate = wake.direction[:, i], wake.speed[:, i], wake.mask[:, i]
+        if wake.turbine_direction is None:
+            direction, speed, candidate = wake.direction[:, i], wake.speed[:, i], wake.mask[:, i]
+            sector_turbines = wake.turbines
+        else:
+            if turbine is None:
+                if len(wake.turbines) > 1:
+                    raise ValueError(f"These candidates use a wind estimated at each turbine, so give `turbine`, one of {wake.turbines}.")
+                turbine = wake.turbines[0]
+            if turbine.upper() not in wake.turbines:
+                raise ValueError(f"Turbine '{turbine}' is not in these candidates, which cover {wake.turbines}.")
+            k = wake.turbines.index(turbine.upper())
+            direction, speed = wake.turbine_direction[:, k], wake.turbine_speed[:, k]
+            candidate = wake.by_turbine[:, i, k]
+            sector_turbines = (turbine.upper(),)
+            if title is None:
+                title = f"{label} — {turbine.upper()} ({wake.criteria['direction_source']}{', anchored' if wake.criteria.get('anchor_to_tower') else ''})"
         other = np.isfinite(direction) & np.isfinite(speed) & ~candidate
         theta = np.radians(direction)
 
@@ -1925,7 +2071,7 @@ class CWEX:
         max_distance_m = wake.criteria.get('max_distance_m')
 
         station_index = self.stations.index(label)
-        for name in wake.turbines:
+        for name in sector_turbines:
             unit, distances = self._tower_offsets(name)
             if max_distance_m is not None and distances[station_index] > max_distance_m:
                 continue
@@ -2270,9 +2416,10 @@ class CWEX:
 
     def plot_wake_geometry(
             self,
-            direction: float,
+            direction: float|None = None,
             turbine: str|list[str] = 'B2',
             *,
+            time: np.datetime64|str|None = None,
             wake_candidates: WakeCandidates|None = None,
             wake_width_deg: float = 5.0,
             wake_model: Literal['frustum', 'wedge'] = 'frustum',
@@ -2294,21 +2441,27 @@ class CWEX:
             return_fig: bool = False
     ) -> plt.Axes|tuple[plt.Figure, plt.Axes]:
         '''
-        Map the wakes that `wake_candidates` assumes for a given wind direction.
+        Map the wakes that `wake_candidates` assumes, for a given wind direction or at a given time.
 
         Each wake starts at a turbine and spreads downwind at a full angle of `wake_width_deg`, from the
-        width of the rotor ('frustum') or from a point ('wedge'). Towers flagged as wake candidates for
-        this direction are outlined in `colour_wake`; they are exactly the towers lying inside a wake.
+        width of the rotor ('frustum') or from a point ('wedge'). Towers flagged as wake candidates are
+        outlined in `colour_wake`; they are exactly the towers lying inside a wake.
 
         Parameters
         ----------
-        direction : float
-            Meteorological wind direction (the direction the wind blows from) in degrees.
+        direction : float or None, optional
+            Meteorological wind direction (the direction the wind blows from) in degrees, applied to every
+            turbine and tower. Give either `direction` or `time`.
         turbine : str or list of str, optional
-            A turbine id, a list of ids, or 'all'. Defaults to 'B2'.
+            A turbine id, a list of ids, or 'all'. Defaults to 'B2'. Ignored with `time`, which draws the
+            turbines in `wake_candidates`.
+        time : np.datetime64 or str or None, optional
+            A time within `wake_candidates`, which must have been detected from a reanalysis. Each turbine's
+            wake is drawn along its own estimated wind in the bin containing `time`, the arrows show each
+            tower's observed wind, and candidates are those flagged in that bin.
         wake_candidates : WakeCandidates or None, optional
             The candidates to take settings from. If provided, wake_width_deg, wake_model and max_distance_m are ignored
-            and taken from `wake_candidates.criteria`. Otherwise, those parameters are used.
+            and taken from `wake_candidates.criteria`. Otherwise, those parameters are used. Required with `time`.
         wake_width_deg : float, optional
             The full angle at which each wake spreads, in degrees. Defaults to 5.0. Ignored if `wake_candidates` is given.
         wake_model : {'frustum', 'wedge'}, optional
@@ -2336,7 +2489,7 @@ class CWEX:
         figsize : tuple of float, optional
             Figure size, used only when `ax` is None.
         title : str or None, optional
-            The axes title. Defaults to the wind direction and turbines.
+            The axes title. Defaults to the wind direction, or the time and wind source.
         ax : matplotlib.axes.Axes or None, optional
             The axes to draw into. If None, one is created.
         return_fig : bool, optional
@@ -2346,12 +2499,35 @@ class CWEX:
         -------
         matplotlib.axes.Axes or tuple of (matplotlib.figure.Figure, matplotlib.axes.Axes)
         '''
-        turbines = self._resolve_turbines(turbine)
-        rotor_diameter_m = self._wake_rotor_diameter(wake_model)
+        if (direction is None) == (time is None):
+            raise ValueError("Give either `direction` or `time`.")
         if wake_candidates is not None:
             wake_width_deg = wake_candidates.criteria.get('wake_width_deg', wake_width_deg)
             wake_model = wake_candidates.criteria.get('wake_model', wake_model)
             max_distance_m = wake_candidates.criteria.get('max_distance_m', max_distance_m)
+        rotor_diameter_m = self._wake_rotor_diameter(wake_model)
+
+        if time is None:
+            turbines = self._resolve_turbines(turbine)
+            turbine_direction = {name: float(direction) for name in turbines}
+            tower_direction = np.full(self.n_stations, float(direction))
+            flagged = None
+        else:
+            wake = wake_candidates
+            if wake is None or wake.turbine_direction is None:
+                raise ValueError("`time` needs `wake_candidates` detected from a reanalysis; use `direction` otherwise.")
+            period_ns = np.timedelta64(wake.period, 'ns').astype('int64')
+            first_bin = np.datetime64(wake.times[0], 'ns').astype('int64') // period_ns
+            row = int(np.datetime64(time, 'ns').astype('int64') // period_ns - first_bin)
+            if not 0 <= row < len(wake.times):
+                raise ValueError(f"time {time} is outside these wake candidates ({wake.times[0]} to {wake.times[-1]}).")
+            turbines = list(wake.turbines)
+            turbine_direction = dict(zip(turbines, wake.turbine_direction[row].astype(float)))
+            tower_direction = np.full(self.n_stations, np.nan)
+            flagged = set()
+            for i, station in enumerate(wake.stations):
+                tower_direction[self.stations.index(station)] = wake.direction[row, i]
+                flagged |= {(station, name) for name in np.array(turbines)[wake.by_turbine[row, i]]}
 
         start_half_width = 0.0 if rotor_diameter_m is None else rotor_diameter_m / 2
 
@@ -2369,13 +2545,15 @@ class CWEX:
         if ax is None:
             _, ax = plt.subplots(figsize=figsize)
 
-        downwind = np.radians(direction + 180)
-        along = np.array([np.sin(downwind), np.cos(downwind)])
-        across = np.array([np.cos(downwind), -np.sin(downwind)])
         spread = np.tan(np.radians(wake_width_deg / 2))
         wake_width_at = {}  # (station, turbine) -> wake width at the tower, in metres
 
         for name in turbines:
+            if not np.isfinite(turbine_direction[name]):
+                continue
+            downwind = np.radians(turbine_direction[name] + 180)
+            along = np.array([np.sin(downwind), np.cos(downwind)])
+            across = np.array([np.cos(downwind), -np.sin(downwind)])
             tx, ty = all_turbines.loc[name, 'geometry'].x, all_turbines.loc[name, 'geometry'].y
             far_half_width = start_half_width + reach * spread
             corners = np.array([
@@ -2393,9 +2571,12 @@ class CWEX:
 
             unit, distances = self._tower_offsets(name)
             bearing = np.degrees(np.arctan2(unit[:, 0], unit[:, 1])) % 360
-            inside = in_wake(direction, bearing, wake_width_deg, distance_m=distances, rotor_diameter_m=rotor_diameter_m)
-            if max_distance_m is not None:
-                inside &= distances <= max_distance_m
+            if flagged is None:
+                inside = in_wake(turbine_direction[name], bearing, wake_width_deg, distance_m=distances, rotor_diameter_m=rotor_diameter_m)
+                if max_distance_m is not None:
+                    inside &= distances <= max_distance_m
+            else:
+                inside = np.array([(station, name) in flagged for station in self.stations])
             downwind_distance = -distances * (unit @ along)
             for j in np.flatnonzero(inside):
                 wake_width_at[(self.stations[j], name)] = 2 * (start_half_width + downwind_distance[j] * spread)
@@ -2408,8 +2589,9 @@ class CWEX:
         ax.scatter(x[candidate], y[candidate], color=colour_towers, marker='^', s=90,
                    edgecolor=colour_wake, linewidth=2, zorder=4)
 
-        east, north = self.downwind_components(np.full(len(x), direction))
-        ax.quiver(x, y, east * arrow_length, north * arrow_length, color=colour_arrows,
+        has_arrow = np.isfinite(tower_direction)
+        east, north = self.downwind_components(tower_direction[has_arrow])
+        ax.quiver(x[has_arrow], y[has_arrow], east * arrow_length, north * arrow_length, color=colour_arrows,
                   angles='xy', scale_units='xy', scale=1, pivot='tail',
                   width=0.004, headwidth=4, headlength=5, headaxislength=4.5, zorder=3)
 
@@ -2443,7 +2625,11 @@ class CWEX:
             ax.add_artist(ScaleBar(1, location='lower right'))
 
         if title is None:
-            title = f'Wind from {direction:g}°'
+            if time is None:
+                title = f'Wind from {direction:g}°'
+            else:
+                source = wake.criteria['direction_source'] + (', anchored' if wake.criteria.get('anchor_to_tower') else '')
+                title = f'{str(wake.times[row])[:16]} + {wake.criteria["detection_averaging"]} — wakes along {source} wind'
         ax.set_title(title)
 
         return (ax.figure, ax) if return_fig else ax

@@ -246,7 +246,8 @@ def in_wake(
     Parameters
     ----------
     direction : np.ndarray
-        Meteorological wind direction (the direction the wind blows from) in degrees.
+        Meteorological wind direction (the direction the wind blows from) in degrees, either measured at
+        the tower or estimated at the turbine.
     bearing : np.ndarray or float
         Bearing from the tower to the turbine in degrees, clockwise from north. Broadcasts against `direction`.
     width_deg : float
@@ -286,9 +287,12 @@ class WakeCandidates:
     by_turbine : np.ndarray
         Boolean, shape (n_bins, n_stations, n_turbines). True where a station may be in the wake of that turbine.
     direction, speed : np.ndarray
-        The wind direction (degrees) and speed used for detection, shape (n_bins, n_stations).
+        The wind direction (degrees) and speed observed at each station, shape (n_bins, n_stations).
     criteria : dict
         The settings used for detection.
+    turbine_direction, turbine_speed : np.ndarray or None
+        The wind direction (degrees) and speed estimated at each turbine, shape (n_bins, n_turbines),
+        when detection used them. None when detection used the stations' own observations.
 
     Methods
     -------
@@ -303,6 +307,8 @@ class WakeCandidates:
     direction: np.ndarray
     speed: np.ndarray
     criteria: dict
+    turbine_direction: np.ndarray|None = None
+    turbine_speed: np.ndarray|None = None
 
     @property
     def mask(self) -> np.ndarray:
@@ -347,4 +353,7 @@ class WakeCandidates:
         return out & inside.reshape(inside.shape + (1,) * (out.ndim - 1))
 
     def __repr__(self):
-        return f'{type(self).__name__}(stations={self.stations}, turbines={self.turbines}, n_bins={len(self.times)}, n_candidates={self.mask.sum(axis=0).tolist()})'
+        source = self.criteria.get('direction_source', 'tower')
+        if self.criteria.get('anchor_to_tower'):
+            source = f'{source}, anchored to towers'
+        return f'{type(self).__name__}(stations={self.stations}, turbines={self.turbines}, source={source!r}, n_bins={len(self.times)}, n_candidates={self.mask.sum(axis=0).tolist()})'

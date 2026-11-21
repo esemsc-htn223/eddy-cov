@@ -625,7 +625,32 @@ def _(cwex, mo, plt, wakes):
 
 
 @app.cell
-def _():
+def _(cwex):
+    # needs reanalysis files: cwex.download_reanalysis('wtk')
+    wakes_wtk = cwex.wake_candidates('all', direction_source = 'wtk')
+    wakes_wtk_anchored = cwex.wake_candidates('all', direction_source = 'wtk', anchor_to_tower = True)
+    wakes_wtk, wakes_wtk_anchored
+    return wakes_wtk, wakes_wtk_anchored
+
+
+@app.cell
+def _(cwex, mo, np, plt, wakes_wtk, wakes_wtk_anchored):
+    _fig, _axs = plt.subplots(1, 2, figsize=(12, 6), subplot_kw={'projection': 'polar'})
+    cwex.plot_wake_candidates('NCAR2', wake_candidates = wakes_wtk, turbine = 'B2', ax = _axs[0])
+    cwex.plot_wake_candidates('NCAR2', wake_candidates = wakes_wtk_anchored, turbine = 'B2', ax = _axs[1])
+    _fig.tight_layout()
+
+    _time = wakes_wtk.times[np.flatnonzero(wakes_wtk.mask[:, 1])[0]]
+    mo.hstack([
+        cwex.plot_wake_geometry(time = _time, wake_candidates = wakes_wtk),
+        _fig
+    ], align = 'center', justify = 'space-around')
+    return
+
+
+@app.cell
+def _(cwex):
+    cwex.download_reanalysis('era5')
     return
 
 
@@ -663,11 +688,6 @@ def _(mo):
     - [Paper](https://arxiv.org/abs/2502.13970v2)
     - [Data](https://data.neonscience.org/data-products/DP4.00200.001)
     """)
-    return
-
-
-@app.cell
-def _():
     return
 
 

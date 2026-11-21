@@ -1,6 +1,6 @@
 __all__ = [
     'REANALYSIS_DIR', 'Coverage', 'Reanalysis', 'ERA5', 'WindToolkit',
-    'DATASETS', 'get_dataset', 'datasets_for_site'
+    'DATASETS', 'get_dataset', 'datasets_for_site', 'wind_at_points'
 ]
 
 import numpy as np
@@ -11,6 +11,7 @@ import requests
 from netCDF4 import Dataset
 
 import os
+import re
 import time
 import pathlib
 import threading
@@ -367,6 +368,31 @@ class ERA5(Reanalysis):
             f'era5_{lat:.3f}_{lon:.3f}_{str(np.datetime64(t_min))[:10]}_{str(np.datetime64(t_max))[:10]}.nc'
         )
 
+    def _find_stored(self, lat: float, lon: float, t_min: np.datetime64, t_max: np.datetime64) -> pathlib.Path:
+        '''
+        A stored file covering a site and window: the file named for them, or else any stored box
+        whose grid (allowing half a cell) and time range cover them.
+        '''
+        path = self._data_path(lat, lon, t_min, t_max)
+        if path.exists():
+            return path
+
+        half_cell = 0.125
+        t_min, t_max = np.datetime64(t_min, 's'), np.datetime64(t_max, 's')
+        for candidate in sorted(self.dir_path.glob('era5_*.nc')):
+            with Dataset(candidate) as ds:
+                lats = np.ma.getdata(ds['latitude'][:])
+                lons = np.ma.getdata(ds['longitude'][:])
+                time_var = ds['valid_time'] if 'valid_time' in ds.variables else ds['time']
+                seconds = np.ma.getdata(time_var[[0, -1]]).astype('timedelta64[s]')
+            start, end = np.datetime64('1970-01-01T00:00:00', 's') + seconds
+            if (lats.min() - half_cell <= lat <= lats.max() + half_cell
+                    and lons.min() - half_cell <= lon <= lons.max() + half_cell
+                    and start <= t_min and t_max <= end + np.timedelta64(1, 'h')):
+                return candidate
+
+        raise self._missing_data(path, t_min, t_max)
+
     def download(
             self, *, lat: float, lon: float,
             t_min: np.datetime64, t_max: np.datetime64,
@@ -425,7 +451,7 @@ class ERA5(Reanalysis):
             return_time: bool = False
     ) -> tuple[np.ndarray, ...]:
         '''
-        Wind direction and speed at a site, from the downloaded ERA5 box.
+        Wind direction and speed at a site, from a downloaded ERA5 box covering it.
 
         Parameters
         ----------
@@ -436,7 +462,7 @@ class ERA5(Reanalysis):
             Interpolated logarithmically between 10 m and 100 m. 
             Heights above 100 m are held at 100 m, and same for heights below 10 m.
         t_min, t_max : np.datetime64
-            The window, also used to find the data file. Both are required.
+            The window, also used to find a stored box covering it. Both are required.
         time_averaging : str or np.timedelta64 or None, optional
             Bin length for the output. ERA5 is hourly, so bins shorter than an hour are
             interpolated rather than averaged. Defaults to '30m'.
@@ -454,9 +480,7 @@ class ERA5(Reanalysis):
             raise ValueError("ERA5.wind needs both t_min and t_max, which identify the downloaded data file.")
         self.check_site(lat, lon, t_min=t_min, t_max=t_max)
 
-        path = self._data_path(lat, lon, t_min, t_max)
-        if not path.exists():
-            raise self._missing_data(path, t_min, t_max)
+        path = self._find_stored(lat, lon, t_min, t_max)
 
         with Dataset(path) as ds:
             time_var = ds['valid_time'] if 'valid_time' in ds.variables else ds['time']
@@ -908,9 +932,9 @@ class WindToolkit(Reanalysis):
             if not path.exists():
                 raise self._missing_data(path, None, None)
 
-        header = pd.read_csv(path, nrows=1)
-        matched_lat = float(header['Latitude'].iloc[0])
-        matched_lon = float(header['Longitude'].iloc[0])
+        header = self._read_header(path)
+        matched_lat = float(header['Latitude'])
+        matched_lon = float(header['Longitude'])
 
         dlat = matched_lat - lat
         dlon = (matched_lon - lon) * np.cos(np.radians(lat))
@@ -923,8 +947,15 @@ class WindToolkit(Reanalysis):
                 f"({self.coverage.region})."
             )
 
-        return {'site_id': header.get('SiteID', pd.Series([None])).iloc[0],
+        return {'site_id': header.get('SiteID'),
                 'latitude': matched_lat, 'longitude': matched_lon, 'distance_km': distance_km}
+
+    @staticmethod
+    def _read_header(path: pathlib.Path) -> dict[str, str]:
+        '''The site metadata on the first line of a stored file, which alternates keys and values.'''
+        with open(path) as f:
+            fields = f.readline().strip().split(',')
+        return dict(zip(fields[::2], fields[1::2]))
 
     @staticmethod
     def _read_stored(path: pathlib.Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -942,17 +973,18 @@ class WindToolkit(Reanalysis):
             The timestamps, the eastward and northward components with the height axis last, and
             the heights themselves.
         '''
-        frame = pd.read_csv(path, skiprows=2)
+        frame = pd.read_csv(path, skiprows=1)
         time = pd.to_datetime(frame[['Year', 'Month', 'Day', 'Hour', 'Minute']]).to_numpy()
 
-        levels = sorted(
-            float(column.split('_')[1].removesuffix('m'))
-            for column in frame.columns if column.startswith('windspeed_')
-        )
+        speed_columns = {float(m.group(1)): column for column in frame.columns
+                         if (m := re.match(r'wind ?speed at (\d+(?:\.\d+)?)m', column))}
+        direction_columns = {float(m.group(1)): column for column in frame.columns
+                             if (m := re.match(r'wind ?direction at (\d+(?:\.\d+)?)m', column))}
+        levels = sorted(set(speed_columns) & set(direction_columns))
         east, north = [], []
         for level in levels:
-            speed = frame[f'windspeed_{level:g}m'].to_numpy(dtype=np.float64)
-            theta = np.radians(frame[f'winddirection_{level:g}m'].to_numpy(dtype=np.float64))
+            speed = frame[speed_columns[level]].to_numpy(dtype=np.float64)
+            theta = np.radians(frame[direction_columns[level]].to_numpy(dtype=np.float64))
             east.append(-speed * np.sin(theta))
             north.append(-speed * np.cos(theta))
 
@@ -1102,3 +1134,53 @@ def datasets_for_site(
         WindToolkit.coverage_for(region) for region in WindToolkit.REGIONS
     ]
     return [c.name for c in candidates if c.covers(t_min = t_min, t_max = t_max, lat = lat, lon = lon)]
+
+
+def wind_at_points(
+        dataset: str|Reanalysis|type[Reanalysis],
+        lats: np.ndarray, lons: np.ndarray, times: np.ndarray, *,
+        period: str|np.timedelta64,
+        height: float = 80.0
+) -> tuple[np.ndarray, np.ndarray]:
+    '''
+    Reanalysis wind direction and speed at several points, on a given grid of time bins.
+
+    Parameters
+    ----------
+    dataset : str or Reanalysis or type
+        The product, as accepted by `get_dataset`.
+    lats, lons : np.ndarray
+        Point coordinates in degrees.
+    times : np.ndarray
+        Bin start times, epoch-anchored multiples of `period` (as from `eddy.util.average_over_time`).
+    period : str or np.timedelta64
+        The bin length.
+    height : float, optional
+        Height above ground in metres. Defaults to 80.
+
+    Returns
+    -------
+    np.ndarray, np.ndarray
+        Direction in degrees and speed, each of shape (len(times), n_points). Bins the product has no
+        value for are NaN.
+    '''
+    product = get_dataset(dataset)
+    times = np.asarray(times).astype('datetime64[ns]')
+    period = pd.Timedelta(period).to_timedelta64().astype('timedelta64[ns]')
+
+    direction = np.full((len(times), len(lats)), np.nan)
+    speed = np.full((len(times), len(lats)), np.nan)
+    if not len(times):
+        return direction, speed
+
+    for k, (lat, lon) in enumerate(zip(lats, lons)):
+        point_time, point_direction, point_speed = product.wind(
+            float(lat), float(lon), height=height, t_min=times[0], t_max=times[-1] + period,
+            time_averaging=period, units='deg', return_time=True
+        )
+        position = np.searchsorted(times, point_time.astype('datetime64[ns]'))
+        matched = (position < len(times)) & (times[np.minimum(position, len(times) - 1)] == point_time)
+        direction[position[matched], k] = point_direction[matched]
+        speed[position[matched], k] = point_speed[matched]
+
+    return direction, speed

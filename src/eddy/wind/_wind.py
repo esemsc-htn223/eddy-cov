@@ -1,5 +1,5 @@
 __all__ = [
-    'psi_m',
+    'psi_m', 'anchored_direction',
     'WindProfile', 'LogLawProfile', 'PowerLawProfile', 'PROFILES', 'get_profile'
 ]
 
@@ -40,6 +40,32 @@ def psi_m(zeta: np.ndarray, *, zeta_limits: tuple[float, float] = (-50.0, 10.0))
     out[stable] = -5 * zeta[stable]
 
     return out
+
+
+def anchored_direction(observed: np.ndarray, reference: np.ndarray, target: np.ndarray) -> np.ndarray:
+    '''
+    Shift an observed wind direction by the modelled change in direction between two places.
+
+    Gives `observed + (target - reference)`, with the difference taken the short way round. Use it to
+    move an observation at one place to another using a model's spatial gradient, so a constant model
+    bias cancels.
+
+    Parameters
+    ----------
+    observed : np.ndarray
+        The observed direction at the reference place, in degrees.
+    reference : np.ndarray
+        The modelled direction at the reference place, in degrees.
+    target : np.ndarray
+        The modelled direction at the target place, in degrees.
+
+    Returns
+    -------
+    np.ndarray
+        The estimated direction at the target place, in degrees on 0-360. NaN where any input is NaN.
+    '''
+    difference = (np.asarray(target) - reference + 180) % 360 - 180
+    return (np.asarray(observed) + difference) % 360
 
 
 class WindProfile:
