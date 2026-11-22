@@ -1317,12 +1317,10 @@ class CWEX:
             t_max: np.datetime64|None = None
     ) -> WakeCandidates:
         '''
-        Periods in which towers may lie in the wake of a turbine.
-
-        A tower is a candidate in an averaging bin when, for the mean wind direction, it lies inside
-        the wake of a turbine, and the mean speed lies within any bounds given. The wind is either
-        observed at each tower, or estimated at each turbine from a reanalysis. Bins with no wind data
-        are not candidates. See `plot_wake_geometry` to view the wakes on a map.
+        Periods in which towers may lie in the wake of a turbine. Candidates are determined by the relative locations
+        of the turbines and towers, the wind direction, and the wind speed if speed bounds are given. 
+        Wind is either observed at each tower, or estimated at each turbine from a reanalysis.
+        Bins with no data are ignored.
 
         Parameters
         ----------
@@ -1499,9 +1497,8 @@ class CWEX:
             force: bool = False
     ) -> list[pathlib.Path]:
         '''
-        Download the reanalysis wind needed by `wake_candidates` for the whole experiment.
-
-        Requires the dataset's credentials; see the dataset's class in `eddy.wind.data`.
+        Download the reanalysis wind needed by `wake_candidates` for the whole experiment. 
+        Requires the dataset's credentials: see the dataset's class in `eddy.wind.data`.
 
         Parameters
         ----------
@@ -1762,7 +1759,7 @@ class CWEX:
     @standardise_df
     def turbines(self) -> gpd.GeoDataFrame:
         '''
-        The wind turbine locations, from `cwex_turbines.kml`.
+        The wind turbine locations, read from the google earth file `cwex_turbines.kml`.
 
         Returns
         -------
@@ -1784,7 +1781,7 @@ class CWEX:
     @standardise_df
     def locations(self) -> gpd.GeoDataFrame:
         '''
-        The towers and turbines together.
+        Locations of EC towers and turbines as a GeoDataFrame.
 
         Returns
         -------
@@ -1803,9 +1800,6 @@ class CWEX:
     ) -> tuple[mcolors.ListedColormap, mcolors.BoundaryNorm]:
         '''
         The discrete colourmap and norm for wind-speed bins.
-
-        Both `plot_windrose` and any shared colourbar should call this, so the bars and the bar
-        cannot drift apart.
 
         Parameters
         ----------
@@ -1846,10 +1840,7 @@ class CWEX:
             wake_candidates: bool|WakeCandidates = False
     ) -> plt.Axes|tuple[plt.Figure, plt.Axes]:
         '''
-        Draw one station's wind rose: a polar histogram of direction, stacked by speed bin.
-
-        Plots a single station onto a single axes - composing a multi-panel figure is the
-        caller's job.
+        Draw the wind rose for the given station - a polar histogram of direction, stacked by speed bin.
 
         Parameters
         ----------
@@ -1967,11 +1958,9 @@ class CWEX:
             station: int|str,
             *,
             wake_candidates: WakeCandidates|None = None,
-            turbine: str|None = None,
+            turbine: str|list[str]|None = None,
             t_min: np.datetime64|None = None,
             t_max: np.datetime64|None = None,
-            speed_bins: np.ndarray|None = None,
-            cmap: str = 'turbo',
             colour_other: str = 'tab:blue',
             alpha_other: float = 0.3,
             colour_candidate: str = 'tab:red',
@@ -1983,14 +1972,9 @@ class CWEX:
             return_fig: bool = False
     ) -> plt.Axes|tuple[plt.Figure, plt.Axes]:
         '''
-        Draw one station's wind as a polar scatter of direction against speed, shading each
-        turbine's wake sector and colouring the wake candidates by speed.
-
-        A sector holds the wind directions that put the station inside that turbine's wake, so its
-        width depends on the wake model and, for 'frustum', on the station's distance from the turbine.
-        Points are the averaging bins used for detection, so every candidate lies inside a sector.
-        For candidates detected from a reanalysis, points are the wind estimated at `turbine`, with that
-        turbine's sector only.
+        Draw the wind speed/direction data from a single EC station as a polar scatter 
+        (r = speed, theta = direction wind blows from). Angles where the wind would be in a wake
+        are highlighted, and any points in these regions are coloured differently. 
 
         Parameters
         ----------
@@ -1998,17 +1982,11 @@ class CWEX:
             The station to plot, as a name or 1-based index. 'all' is not accepted.
         wake_candidates : WakeCandidates or None, optional
             The candidates to draw. Must cover `station`. If None (default), `wake_candidates()`
-            is run with its defaults for this station over `t_min`/`t_max`.
-        turbine : str or None, optional
-            The turbine whose estimated wind to plot, for candidates detected from a reanalysis.
-            Required there unless the candidates hold a single turbine. Ignored otherwise.
+            are calculated for this station using default parameters between `t_min`/`t_max`.
+        turbine : str or list of str or None, optional
+            The turbine(s) to plot, from those in the candidates. If None (default), all of them.
         t_min, t_max : np.datetime64 or None, optional
             The window to detect over when `wake_candidates` is None. Ignored otherwise.
-        speed_bins : np.ndarray or None, optional
-            Speed bin edges for the candidate colours, in m/s. Defaults to 2 m/s bins from 0 to 18,
-            matching `plot_windrose`.
-        cmap : str, optional
-            The colourmap sampled for the speed bins. Defaults to 'turbo'.
         colour_other : str, optional
             The colour of bins that are not candidates. Defaults to 'darkgrey'.
         alpha_other : float, optional
@@ -2022,7 +2000,8 @@ class CWEX:
         legend : bool, optional
             If True (default), label the candidates, other bins and sectors.
         title : str or None, optional
-            The axes title. Defaults to the station name.
+            The axes title. Defaults to the station name, with the turbines when `turbine` is given and
+            the wind source for a reanalysis.
         ax : matplotlib.axes.Axes or None, optional
             A polar axes to draw into. If None, one is created.
         return_fig : bool, optional
@@ -2038,24 +2017,33 @@ class CWEX:
         )
 
         i = wake.stations.index(label)
-        if wake.turbine_direction is None:
-            direction, speed, candidate = wake.direction[:, i], wake.speed[:, i], wake.mask[:, i]
+        if turbine is None:
             sector_turbines = wake.turbines
         else:
-            if turbine is None:
-                if len(wake.turbines) > 1:
-                    raise ValueError(f"These candidates use a wind estimated at each turbine, so give `turbine`, one of {wake.turbines}.")
-                turbine = wake.turbines[0]
-            if turbine.upper() not in wake.turbines:
-                raise ValueError(f"Turbine '{turbine}' is not in these candidates, which cover {wake.turbines}.")
-            k = wake.turbines.index(turbine.upper())
-            direction, speed = wake.turbine_direction[:, k], wake.turbine_speed[:, k]
-            candidate = wake.by_turbine[:, i, k]
-            sector_turbines = (turbine.upper(),)
-            if title is None:
-                title = f"{label} — {turbine.upper()} ({wake.criteria['direction_source']}{', anchored' if wake.criteria.get('anchor_to_tower') else ''})"
+            sector_turbines = tuple(t.upper() for t in ([turbine] if isinstance(turbine, str) else turbine))
+            missing = [t for t in sector_turbines if t not in wake.turbines]
+            if missing:
+                raise ValueError(f"Turbine(s) {missing} are not in these candidates. Valid turbines are: {wake.turbines}.")
+        ks = [wake.turbines.index(t) for t in sector_turbines]
+
+        if wake.turbine_direction is None:
+            direction, speed = wake.direction[:, i], wake.speed[:, i]
+            candidate = wake.by_turbine[:, i, ks].any(axis=1)
+        else:
+            direction = wake.turbine_direction[:, ks].T.ravel()
+            speed = wake.turbine_speed[:, ks].T.ravel()
+            candidate = wake.by_turbine[:, i, ks].T.ravel()
         other = np.isfinite(direction) & np.isfinite(speed) & ~candidate
         theta = np.radians(direction)
+
+        counts = wake.counts(turbine=turbine)[label]
+
+        if title is None:
+            title = label
+            if turbine is not None:
+                title = f"{title} — {', '.join(sector_turbines)}"
+            if wake.turbine_direction is not None:
+                title = f"{title} ({wake.criteria['direction_source']}{', anchored' if wake.criteria.get('anchor_to_tower') else ''})"
 
         if ax is None:
             _, ax = plt.subplots(figsize=(6, 6), subplot_kw={'projection': 'polar'})
@@ -2085,9 +2073,8 @@ class CWEX:
 
         ax.scatter(theta[other], speed[other], s=1, alpha=alpha_other, color=colour_other)
 
-        speed_map, speed_norm = self.speed_colourmap(speed_bins, cmap)
         ax.scatter(
-            theta[candidate], speed[candidate], color=colour_candidate, cmap=speed_map, norm=speed_norm,
+            theta[candidate], speed[candidate], color=colour_candidate,
             s=2, zorder=3, alpha=alpha_candidate
         )
 
@@ -2101,9 +2088,9 @@ class CWEX:
             ax.legend(
                 handles=[
                     plt.Line2D([], [], linestyle='none', marker='o', markersize=2, markerfacecolor=colour_candidate,
-                               label=f'Wake candidate (n={int(candidate.sum())})'),
+                               label=f"Wake candidate (n={counts['candidates']} bins)"),
                     plt.Line2D([], [], linestyle='none', marker='o', markersize=1, color=colour_other,
-                               label=f'Other (n={int(other.sum())})'),
+                               label=f"Other (n={counts['other']} bins)"),
                     plt.Rectangle((0, 0), 1, 1, color=colour_candidate, alpha=0.2,
                                   label=f'Wake sector ({wake.criteria.get("wake_model", "wedge")}, {wake.criteria["wake_width_deg"]:g}°)'),
                 ],
@@ -2441,11 +2428,11 @@ class CWEX:
             return_fig: bool = False
     ) -> plt.Axes|tuple[plt.Figure, plt.Axes]:
         '''
-        Map the wakes that `wake_candidates` assumes, for a given wind direction or at a given time.
+        Map the wakes from `wake_candidates` for a given wind direction or at a given time.
 
         Each wake starts at a turbine and spreads downwind at a full angle of `wake_width_deg`, from the
-        width of the rotor ('frustum') or from a point ('wedge'). Towers flagged as wake candidates are
-        outlined in `colour_wake`; they are exactly the towers lying inside a wake.
+        width of the rotor ('frustum') or from a point ('wedge'). Towers identified as wake candidates are
+        outlined in `colour_wake`.
 
         Parameters
         ----------
@@ -2453,7 +2440,7 @@ class CWEX:
             Meteorological wind direction (the direction the wind blows from) in degrees, applied to every
             turbine and tower. Give either `direction` or `time`.
         turbine : str or list of str, optional
-            A turbine id, a list of ids, or 'all'. Defaults to 'B2'. Ignored with `time`, which draws the
+            A turbine id, a list of ids, or 'all'. Defaults to 'B2'. Ignored with `time`, which uses the
             turbines in `wake_candidates`.
         time : np.datetime64 or str or None, optional
             A time within `wake_candidates`, which must have been detected from a reanalysis. Each turbine's

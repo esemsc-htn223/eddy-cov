@@ -200,10 +200,10 @@ def wake_half_angle(
         width_deg: float, distance_m: np.ndarray|float|None = None, rotor_diameter_m: float|None = None
     ) -> np.ndarray|float:
     '''
-    Half the angle, seen from the wake source, within which the wind must blow towards a tower for the tower to lie in the wake.
+    The largest angle between the wind direction and a tower's bearing to the turbine for which the tower lies in the wake.
 
-    Without a rotor diameter the wake is a wedge from a point, so this is `width_deg / 2`. With one it is a
-    frustum: the wake starts as wide as the rotor and spreads at `width_deg`, so nearer towers have wider angles.
+    When `rotor_diameter_m` is None, this is `width_deg / 2` as the wake is a wedge. 
+    If `rotor_diameter_m` is given, the wake is a frustum and the half-angle is wider for nearer towers.
 
     Parameters
     ----------
@@ -238,10 +238,9 @@ def in_wake(
         rotor_diameter_m: float|None = None
     ) -> np.ndarray:
     '''
-    Whether a tower lies in the wake of a turbine, given the wind direction.
-
-    The wake opens downwind from the turbine at a full angle of `width_deg`. With `rotor_diameter_m` it starts as
-    wide as the rotor (a frustum); without, it starts from a point (a wedge). See `wake_half_angle`.
+    Determine if a tower is in the wake of a turbine given the wind direction.
+    Wakes are either modelled as a wedge from a point (`rotor_diameter_m` is None) or 
+    a frustum (otherwise) with a base width equal to the rotor diameter.
 
     Parameters
     ----------
@@ -271,8 +270,7 @@ def in_wake(
 @dataclass(frozen=True)
 class WakeCandidates:
     '''
-    Periods in which towers may lie in the wake of a turbine, on a grid of fixed-length,
-    epoch-anchored time bins.
+    Periods when towers may be in a turbine wake on a grid of fixed-length time bins.
 
     Attributes
     ----------
@@ -298,6 +296,8 @@ class WakeCandidates:
     -------
     at(times, station='all')
         The candidate mask at arbitrary timestamps.
+    counts(turbine=None)
+        The number of candidate, other and missing bins for each station.
     '''
     times: np.ndarray
     period: np.timedelta64
@@ -317,7 +317,7 @@ class WakeCandidates:
 
     def at(self, times: np.ndarray, station: str = 'all') -> np.ndarray:
         '''
-        The candidate mask at arbitrary timestamps, from the bin each falls in.
+        The candidate mask at the given times.
 
         Parameters
         ----------
@@ -351,6 +351,54 @@ class WakeCandidates:
 
         out = mask[np.where(inside, bin_index, 0)] if len(self.times) else np.zeros((len(bin_index),) + mask.shape[1:], dtype=bool)
         return out & inside.reshape(inside.shape + (1,) * (out.ndim - 1))
+
+    def counts(self, turbine: str|list[str]|None = None) -> dict[str, dict[str, int]]:
+        '''
+        The number of candidate, other and missing bins for each station.
+
+        Parameters
+        ----------
+        turbine : str or list of str or None, optional
+            The turbine(s) to count candidates for, from `turbines`. If None (default), all of them.
+
+        Returns
+        -------
+        dict of str to dict of str to int
+            Keyed by station, each with 'candidates' (bins flagged for any of the turbines), 'other'
+            (bins with wind data that are not candidates) and 'nan' (bins with no wind data). The three
+            sum to the number of bins.
+
+        Raises
+        ------
+        ValueError
+            If a turbine is not in `turbines`.
+        '''
+        if turbine is None:
+            names = self.turbines
+        else:
+            names = tuple(t.upper() for t in ([turbine] if isinstance(turbine, str) else turbine))
+            missing = [t for t in names if t not in self.turbines]
+            if missing:
+                raise ValueError(f"Turbine(s) {missing} are not in these candidates, which cover {self.turbines}.")
+        ks = [self.turbines.index(t) for t in names]
+
+        candidate = self.by_turbine[:, :, ks].any(axis=-1)
+        if self.turbine_direction is None:
+            has_data = np.isfinite(self.direction) & np.isfinite(self.speed)
+        else:
+            has_data = np.broadcast_to(
+                (np.isfinite(self.turbine_direction[:, ks]) & np.isfinite(self.turbine_speed[:, ks])).any(axis=1)[:, None],
+                candidate.shape
+            )
+
+        return {
+            station: {
+                'candidates': int(candidate[:, i].sum()),
+                'other': int((has_data[:, i] & ~candidate[:, i]).sum()),
+                'nan': int((~has_data[:, i] & ~candidate[:, i]).sum()),
+            }
+            for i, station in enumerate(self.stations)
+        }
 
     def __repr__(self):
         source = self.criteria.get('direction_source', 'tower')

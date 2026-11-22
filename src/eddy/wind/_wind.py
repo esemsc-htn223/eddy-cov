@@ -44,11 +44,8 @@ def psi_m(zeta: np.ndarray, *, zeta_limits: tuple[float, float] = (-50.0, 10.0))
 
 def anchored_direction(observed: np.ndarray, reference: np.ndarray, target: np.ndarray) -> np.ndarray:
     '''
-    Shift an observed wind direction by the modelled change in direction between two places.
-
-    Gives `observed + (target - reference)`, with the difference taken the short way round. Use it to
-    move an observation at one place to another using a model's spatial gradient, so a constant model
-    bias cancels.
+    Shift an observed wind direction by the modelled change in direction between two places. 
+    Gives `observed + (target - reference)`.
 
     Parameters
     ----------
@@ -180,7 +177,7 @@ class LogLawProfile(WindProfile):
         '''
         The roughness length implied by the measured wind.
 
-        The psi_m(z0 / L) term is dropped, as it is of order 1e-3 for a crop canopy.
+        (Note the psi_m(z0 / L) term is dropped, as it is of order 1e-3 for a crop canopy.)
 
         Returns
         -------
@@ -195,7 +192,7 @@ class LogLawProfile(WindProfile):
     def validity(self, height: float, *, obukhov_length: np.ndarray) -> dict[str, np.ndarray]:
         '''
         The stability parameter zeta at the given height, 
-        and whether similarity theory holds there.
+        and whether similarity theory is valid there.
 
         Parameters
         ----------
@@ -220,11 +217,7 @@ class PowerLawProfile(WindProfile):
     '''
     The engineering power law, U(z) = U_r * ((z - d) / (z_r - d)) ** alpha.
 
-    Carries no validity information. 
-    , so it is offered as an alternative rather than a default.
-    Fitting `alpha` from the 4.5 m sonic and 10 m vane of a CWEX tower does not work - the lever
-    arm is far too short, and the fitted exponent reaches 0.9 at the 95th percentile, which sends
-    hub-height speeds to implausible values. A fixed exponent is bounded, if crude.
+    Carries no validity information. Crude model, dont expect great results!
 
     Parameters
     ----------
@@ -285,7 +278,7 @@ PROFILES: dict[str, type[WindProfile]] = {
 
 def get_profile(spec: str|WindProfile|type[WindProfile], **kwargs) -> WindProfile:
     '''
-    Resolve a profile given as a name, a class or an instance.
+    Get a new instance of a wind profile from a name, class or an instance.
 
     Parameters
     ----------

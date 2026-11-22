@@ -625,12 +625,30 @@ def _(cwex, mo, plt, wakes):
 
 
 @app.cell
+def _(wakes):
+    _counts = wakes.counts()
+
+    _comb_counts = {}
+    _comb_counts['train(1+4)'] = {_k: _counts['NCAR1'][_k] + _counts['NCAR4'][_k] for _k in _counts['NCAR1'].keys()}
+    _comb_counts['val(3)'] = _counts['NCAR3']
+    _comb_counts['test(2)'] = _counts['NCAR2']
+    _comb_counts
+    return
+
+
+@app.cell
 def _(cwex):
     # needs reanalysis files: cwex.download_reanalysis('wtk')
-    wakes_wtk = cwex.wake_candidates('all', direction_source = 'wtk')
-    wakes_wtk_anchored = cwex.wake_candidates('all', direction_source = 'wtk', anchor_to_tower = True)
+    wakes_wtk = cwex.wake_candidates('all', direction_source = 'era5')
+    wakes_wtk_anchored = cwex.wake_candidates('all', direction_source = 'era5', anchor_to_tower = True)
     wakes_wtk, wakes_wtk_anchored
     return wakes_wtk, wakes_wtk_anchored
+
+
+@app.cell
+def _(cwex, wakes_wtk):
+    cwex.plot_wake_candidates('NCAR2', wake_candidates = wakes_wtk, turbine = None)
+    return
 
 
 @app.cell
@@ -651,6 +669,31 @@ def _(cwex, mo, np, plt, wakes_wtk, wakes_wtk_anchored):
 @app.cell
 def _(cwex):
     cwex.download_reanalysis('era5')
+    return
+
+
+@app.cell
+def _(cwex):
+    cwex.timeseries()
+    return
+
+
+@app.cell
+def _(cwex):
+    cwex.plot_wake_geometry(0)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    train/val/test split
+    - each should have the same/similar proportion of wake candidates
+        - wake candidates should be defined consistently across each - i.e., same turbines, etc.
+    - could split by tower, though they're not created equal (differing distances from turbines) so this would introduce bias. shouldnt do this.
+    - Could split by sample, though this limits what we can calculate from the timeseries. Not practical.
+    - Best split is by time.
+    """)
     return
 
 
