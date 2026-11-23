@@ -7,6 +7,7 @@ import geopandas as gpd
 from netCDF4 import Dataset
 from matplotlib import pyplot as plt
 from matplotlib import colors as mcolors
+from matplotlib import dates as mdates
 from matplotlib_scalebar.scalebar import ScaleBar
 
 import os
@@ -1965,7 +1966,9 @@ class CWEX:
             alpha_other: float = 0.3,
             colour_candidate: str = 'tab:red',
             alpha_candidate: float = 1.0,
-            r_max: float|None = None,
+            colour_by: Literal['time', 'tke']|None = None,
+            cmap: str = 'viridis',
+            speed_limit: float|None = None,
             legend: bool = True,
             title: str|None = None,
             ax: plt.Axes|None = None,
@@ -1995,8 +1998,14 @@ class CWEX:
             The colour of the wake sectors and candidates. Defaults to 'tab:red'.
         alpha_candidate : float, optional
             The alpha of the wake sectors and candidates. Defaults to 1.0.
-        r_max : float or None, optional
-            The radial (speed) limit in m/s. If None (default), just above the fastest bin.
+        colour_by : {'time', 'tke'} or None, optional
+            The variable to colour points by instead of candidate/other: the bin's start time, or the
+            station's mean TKE in the bin (from `tke`). If None (default), points use `colour_candidate`
+            and `colour_other`.
+        cmap : str, optional
+            The colourmap for `colour_by`. Defaults to 'viridis'. Ignored if `colour_by` is None.
+        speed_limit : float or None, optional
+            The max speed to plot in m/s. If None (default), all points are plotted.
         legend : bool, optional
             If True (default), label the candidates, other bins and sectors.
         title : str or None, optional
@@ -2029,10 +2038,12 @@ class CWEX:
         if wake.turbine_direction is None:
             direction, speed = wake.direction[:, i], wake.speed[:, i]
             candidate = wake.by_turbine[:, i, ks].any(axis=1)
+            times = wake.times
         else:
             direction = wake.turbine_direction[:, ks].T.ravel()
             speed = wake.turbine_speed[:, ks].T.ravel()
             candidate = wake.by_turbine[:, i, ks].T.ravel()
+            times = np.tile(wake.times, len(ks))
         other = np.isfinite(direction) & np.isfinite(speed) & ~candidate
         theta = np.radians(direction)
 
@@ -2051,7 +2062,7 @@ class CWEX:
         ax.set_theta_zero_location('N')
         ax.set_theta_direction(-1)  # clockwise - meteorological convention
 
-        top = r_max if r_max is not None else (
+        top = speed_limit if speed_limit is not None else (
             1.05 * np.nanmax(speed) if np.isfinite(speed).any() else 1.0
         )
         lower = wake.criteria.get('speed_lower_bound') or 0.0
@@ -2064,19 +2075,46 @@ class CWEX:
             if max_distance_m is not None and distances[station_index] > max_distance_m:
                 continue
             bearing = np.arctan2(unit[station_index, 0], unit[station_index, 1])
-            sector_width = 2 * np.radians(wake_half_angle(
+            half_width = np.radians(wake_half_angle(
                 wake.criteria['wake_width_deg'], distances[station_index], wake.criteria.get('rotor_diameter_m')
             ))
-            ax.bar(bearing, upper - lower, width=sector_width, bottom=lower,
+            ax.axvspan(bearing - half_width, bearing + half_width, ymin=lower/top, ymax=upper/top,
                    color=colour_candidate, alpha=0.2, linewidth=0, zorder=1)
             ax.text(bearing, top, name, ha='center', va='bottom', fontsize=8, color=colour_candidate)
 
-        ax.scatter(theta[other], speed[other], s=1, alpha=alpha_other, color=colour_other)
+        if colour_by is not None:
+            if colour_by == 'time':
+                values = mdates.date2num(times.astype('datetime64[ms]').astype(object))
+                norm = mcolors.Normalize(values.min(), values.max())
+                extend = 'neither'
+            elif colour_by == 'tke':
+                values = np.tile(self._binned_tke(label, wake), len(times) // len(wake.times))
+                norm = mcolors.Normalize(np.nanmin(values), np.nanpercentile(values, 99))
+                extend = 'max'
+            else:
+                raise ValueError(f"Invalid colour_by '{colour_by}'. Must be 'time', 'tke' or None.")
 
-        ax.scatter(
-            theta[candidate], speed[candidate], color=colour_candidate,
-            s=2, zorder=3, alpha=alpha_candidate
-        )
+            uncoloured = ~np.isfinite(values)
+            ax.scatter(theta[uncoloured], speed[uncoloured], s=1, alpha=alpha_other, color='lightgrey')
+            coloured_other, coloured_candidate = other & ~uncoloured, candidate & ~uncoloured
+            points = ax.scatter(theta[coloured_other], speed[coloured_other], s=1, alpha=alpha_other,
+                                c=values[coloured_other], cmap=cmap, norm=norm)
+            ax.scatter(theta[coloured_candidate], speed[coloured_candidate], s=2, zorder=3, alpha=alpha_candidate,
+                       c=values[coloured_candidate], cmap=cmap, norm=norm)
+            colourbar = ax.figure.colorbar(points, ax=ax, location='bottom', shrink=0.7, pad=0.08, extend=extend)
+            colourbar.solids.set(alpha=1)
+            if colour_by == 'time':
+                locator = mdates.AutoDateLocator()
+                colourbar.ax.xaxis.set_major_locator(locator)
+                colourbar.ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
+            else:
+                colourbar.set_label('TKE / m$^2$ s$^{-2}$')
+        else:
+            ax.scatter(theta[other], speed[other], s=1, alpha=alpha_other, color=colour_other)
+            ax.scatter(
+                theta[candidate], speed[candidate], color=colour_candidate,
+                s=2, zorder=3, alpha=alpha_candidate
+            )
 
         ax.set_ylim(0, top)
         ax.set_xticks(np.radians(np.arange(0, 360, 45)))
@@ -2087,9 +2125,11 @@ class CWEX:
         if legend:
             ax.legend(
                 handles=[
-                    plt.Line2D([], [], linestyle='none', marker='o', markersize=2, markerfacecolor=colour_candidate,
+                    plt.Line2D([], [], linestyle='none', marker='o', markersize=2,
+                               color='grey' if colour_by is not None else colour_candidate,
                                label=f"Wake candidate (n={counts['candidates']} bins)"),
-                    plt.Line2D([], [], linestyle='none', marker='o', markersize=1, color=colour_other,
+                    plt.Line2D([], [], linestyle='none', marker='o', markersize=1,
+                               color='grey' if colour_by is not None else colour_other,
                                label=f"Other (n={counts['other']} bins)"),
                     plt.Rectangle((0, 0), 1, 1, color=colour_candidate, alpha=0.2,
                                   label=f'Wake sector ({wake.criteria.get("wake_model", "wedge")}, {wake.criteria["wake_width_deg"]:g}°)'),
@@ -2099,6 +2139,17 @@ class CWEX:
 
         return (ax.figure, ax) if return_fig else ax
 
+    def _binned_tke(self, station: str, wake: WakeCandidates) -> np.ndarray:
+        '''The station's mean TKE in each bin of `wake`, NaN where there is none.'''
+        time, tke = self.tke(station=station, t_min=wake.times[0], t_max=wake.times[-1] + wake.period, return_time=True)
+        period_ns = np.timedelta64(wake.period, 'ns').astype('int64')
+        bin_index = time.astype('datetime64[ns]').astype('int64') // period_ns - wake.times[0].astype('datetime64[ns]').astype('int64') // period_ns
+        valid = (bin_index >= 0) & (bin_index < len(wake.times)) & np.isfinite(tke)
+        totals = np.bincount(bin_index[valid], weights=tke[valid], minlength=len(wake.times))
+        counts = np.bincount(bin_index[valid], minlength=len(wake.times))
+        with np.errstate(invalid='ignore', divide='ignore'):
+            return np.where(counts > 0, totals / counts, np.nan)
+
     def plot_tke(
             self,
             station: int|str,
@@ -2106,6 +2157,7 @@ class CWEX:
             t_min: np.datetime64|None = None,
             t_max: np.datetime64|None = None,
             colour: str = 'tab:blue',
+            colour_candidate: str = 'tab:red',
             gap_shading: bool = True,
             title: str|None = None,
             ax: plt.Axes|None = None,
@@ -2126,9 +2178,10 @@ class CWEX:
             Bounds on the timestamps to include.
         colour : str, optional
             The marker colour. Defaults to 'tab:blue'.
+        colour_candidate : str, optional
+            The marker colour for wake candidates, when `wake_candidates` is given. Defaults to 'tab:red'.
         gap_shading : bool, optional
-            If True (default), shade the periods with no data in grey. With `wake_candidates`,
-            periods outside the candidates are shaded too.
+            If True (default), shade the periods with no data in grey.
         title : str or None, optional
             The axes title. Defaults to the station name.
         ax : matplotlib.axes.Axes or None, optional
@@ -2136,7 +2189,8 @@ class CWEX:
         return_fig : bool, optional
             If True, return the Figure and Axes. Defaults to False.
         wake_candidates : bool or WakeCandidates, optional
-            Restrict to periods of likely turbine wakes. See `timeseries`. Defaults to False.
+            Highlight periods when the station was likely within a turbine wake. See `timeseries`.
+            Defaults to False.
 
         Returns
         -------
@@ -2149,14 +2203,18 @@ class CWEX:
         if ax is None:
             _, ax = plt.subplots(figsize=(10, 3))
 
-        time, tke = self.tke(
-            station=station,
-            t_min=t_min, t_max=t_max, return_time=True,
-            wake_candidates=wake_candidates
-        )
+        time, tke = self.tke(station=station, t_min=t_min, t_max=t_max, return_time=True)
 
-        ax.scatter(time, tke, marker='.', s=1, alpha=0.5, linewidth=0.25, color=colour)
+        if time.size:
+            ax.set_xlim(time[0], time[-1])
 
+        wake = self._resolve_wake(wake_candidates, station=station, t_min=t_min, t_max=t_max)
+        candidate = (np.zeros(time.shape, dtype=bool) if wake is None
+                     else wake.at(time, station=self._station_label(station)))
+        point_style = dict(marker='.', s=1, alpha=0.5, linewidth=0.25)
+        ax.scatter(time[~candidate], tke[~candidate], color=colour, **point_style)
+        if candidate.any():
+            ax.scatter(time[candidate], tke[candidate], color=colour_candidate, zorder=3, **point_style)
         if gap_shading:
             ax.fill_between(
                 time, 0, 1, where=np.isnan(tke),
@@ -2165,8 +2223,7 @@ class CWEX:
 
         ax.set_ylabel('TKE / m$^2$ s$^{-2}$')
         ax.set_title(title if title is not None else label)
-        if time.size:
-            ax.set_xlim(time[0], time[-1])
+        
 
         return (ax.figure, ax) if return_fig else ax
 

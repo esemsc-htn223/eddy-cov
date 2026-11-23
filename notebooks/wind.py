@@ -290,6 +290,8 @@ def _(mo):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    > <mark>TODO</mark>
+
     Local sources may contain smaller plants (e.g. single turbines), which increase the likelihood of a match.
 
     Sources:
@@ -530,13 +532,14 @@ def _():
 
 @app.cell
 def _(cwex, mo, np, plt):
+    # recreating the CWEX NCAR1 windrose
     from matplotlib.image import imread
 
     _tmin = np.datetime64('2011-07-02T00:00:00')
     _tmax = np.datetime64('2011-08-17T00:00:00')
 
     _ax1 = cwex.plot_windrose(
-        1, #samples = 'all',
+        'NCAR1', #samples = 'all',
         instrument = 'vane',
         time_averaging = '15m'
     )
@@ -562,43 +565,6 @@ def _(cwex, np):
 
 @app.cell
 def _(cwex):
-    wd, ws = cwex.wind(station = 1)
-    return wd, ws
-
-
-@app.cell
-def _(np, plt, wd, ws):
-    _fig, _ax = plt.subplots(figsize=(6, 6), subplot_kw={'projection': 'polar'})
-
-    _ax.scatter(
-        np.radians(wd), ws, s = 1, alpha = 0.2
-    )
-    _ax.set_theta_zero_location('N')
-    _ax.set_theta_direction(-1)
-    _ax
-
-
-    _WIDTH = 5  # degrees
-    _ax.axvspan(
-        np.radians(180-_WIDTH/2), np.radians(180+_WIDTH/2), color = 'red', alpha = 0.2
-    )
-
-    _index = (wd >= 180-_WIDTH/2) & (wd <= 180+_WIDTH/2)
-
-    _ax.scatter(
-        np.radians(wd[_index]), ws[_index], s = 2, alpha = 1, color = 'red'
-    )
-    return
-
-
-@app.cell
-def _(cwex):
-    cwex.metadata
-    return
-
-
-@app.cell
-def _(cwex):
     wakes = cwex.wake_candidates(
         'all',
         # t_min = np.datetime64('2011-07-02T00:00:00'),
@@ -612,20 +578,93 @@ def _(cwex):
 def _(cwex, mo, plt, wakes):
     _fig, _axs = plt.subplots(4, 1, figsize=(5, 16), subplot_kw={'projection': 'polar'})
 
-    [cwex.plot_wake_candidates(len(cwex.stations) - _i, wake_candidates = wakes, ax=_axs[_i]) for _i in range(len(cwex.stations))]
+    [cwex.plot_wake_candidates(
+        len(cwex.stations) - _i, wake_candidates = wakes, ax=_axs[_i],
+        colour_by='tke') for _i in range(len(cwex.stations))]
     _fig.tight_layout()
 
     _axs_geom = cwex.plot_wake_geometry(190, 'all', wake_candidates=wakes)
 
     mo.hstack([
-        _axs_geom,
+        #_axs_geom,
         _fig
     ], align = 'center', justify = 'space-around')
     return
 
 
 @app.cell
+def _(cwex):
+    # needs reanalysis files: cwex.download_reanalysis('wtk')
+    wakes_rean = cwex.wake_candidates('all', direction_source = 'era5')
+    wakes_rean_anchored = cwex.wake_candidates('all', direction_source = 'era5', anchor_to_tower = True)
+    wakes_rean, wakes_rean_anchored
+    return
+
+
+app._unparsable_cell(
+    r"""
+    _fig, _axs = plt.subplots(1, 2, figsize=(12, 6), subplot_kw={'projection': 'polar'})
+    cwex.plot_wake_candidates('NCAR2', wake_candidates = wakes, turbine = 'B2', ax = _axs[0], r_max = )
+    cwex.plot_wake_candidates('NCAR2', wake_candidates = wakes_rean_anchored, turbine = 'B2', ax = _axs[1])
+    _axs[0].set_ylim(_axs[1].get_ylim())
+    _fig.tight_layout()
+
+    _time = wakes_rean.times[np.flatnonzero(wakes_rean.mask[:, 1])[0]]
+    mo.hstack([
+        #cwex.plot_wake_geometry(time = _time, wake_candidates = wakes_rean_anchored),
+        _fig
+    ], align = 'center', justify = 'space-around')
+    """,
+    name="_"
+)
+
+
+@app.cell
+def _(cwex):
+    cwex.plot_wake_geometry(0)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ##### 2.1.1 - Detection methods
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **Supervised learning:**
+
+    train/val/test split
+    - each should have the same/similar proportion of wake candidates
+        - wake candidates should be defined consistently across each - i.e., same turbines, etc.
+    - could split by tower, though they're not created equal (differing distances from turbines) so this would introduce bias. shouldnt do this.
+    - Could split by sample, though this limits what we can calculate from the timeseries. Not practical.
+    - Best split is by time.
+
+
+
+    **Unsupervised learning**
+    - Time series clustering
+
+
+    **Normal behaviour modelling**
+    - Model fit to regular wind flow - identified as when the wind is not blowing in from the turbine
+        - Then classify if the data from the turbine fits - deviance is a detection
+    - Fit two models, one of free-stream/no wake, and one which is the same, but perturbed by a wake
+        - Easiest is physics based - wake modelled by a gaussian defecit per wake in the system (could combine all into one for greater distances, as it would be hard/impossible to resolve)
+        - ML could use candidates identified via other methods and fit there. Advantage would be generalisability?
+    """)
+    return
+
+
+@app.cell
 def _(wakes):
+    # counts for train/test split in supervised learning using 
+    # wake candidates as targets
     _counts = wakes.counts()
 
     _comb_counts = {}
@@ -638,62 +677,22 @@ def _(wakes):
 
 @app.cell
 def _(cwex):
-    # needs reanalysis files: cwex.download_reanalysis('wtk')
-    wakes_wtk = cwex.wake_candidates('all', direction_source = 'era5')
-    wakes_wtk_anchored = cwex.wake_candidates('all', direction_source = 'era5', anchor_to_tower = True)
-    wakes_wtk, wakes_wtk_anchored
-    return wakes_wtk, wakes_wtk_anchored
-
-
-@app.cell
-def _(cwex, wakes_wtk):
-    cwex.plot_wake_candidates('NCAR2', wake_candidates = wakes_wtk, turbine = None)
-    return
-
-
-@app.cell
-def _(cwex, mo, np, plt, wakes_wtk, wakes_wtk_anchored):
-    _fig, _axs = plt.subplots(1, 2, figsize=(12, 6), subplot_kw={'projection': 'polar'})
-    cwex.plot_wake_candidates('NCAR2', wake_candidates = wakes_wtk, turbine = 'B2', ax = _axs[0])
-    cwex.plot_wake_candidates('NCAR2', wake_candidates = wakes_wtk_anchored, turbine = 'B2', ax = _axs[1])
-    _fig.tight_layout()
-
-    _time = wakes_wtk.times[np.flatnonzero(wakes_wtk.mask[:, 1])[0]]
-    mo.hstack([
-        cwex.plot_wake_geometry(time = _time, wake_candidates = wakes_wtk),
-        _fig
-    ], align = 'center', justify = 'space-around')
+    # vars available in CWEX dataset
+    {_var: _vals['dimensions'] for _var, _vals in cwex.metadata.items() if _var != 'time' and 'time' in _vals.get('dimensions', [])}
     return
 
 
 @app.cell
 def _(cwex):
-    cwex.download_reanalysis('era5')
+    cwex.plot_tke('NCAR1', wake_candidates = True)
     return
 
 
 @app.cell
-def _(cwex):
-    cwex.timeseries()
-    return
+def _(cwex, np):
+    _t, _  = cwex.tke(station='NCAR1', wake_candidates = False, return_time=True)
 
-
-@app.cell
-def _(cwex):
-    cwex.plot_wake_geometry(0)
-    return
-
-
-@app.cell(hide_code=True)
-def _(mo):
-    mo.md(r"""
-    train/val/test split
-    - each should have the same/similar proportion of wake candidates
-        - wake candidates should be defined consistently across each - i.e., same turbines, etc.
-    - could split by tower, though they're not created equal (differing distances from turbines) so this would introduce bias. shouldnt do this.
-    - Could split by sample, though this limits what we can calculate from the timeseries. Not practical.
-    - Best split is by time.
-    """)
+    np.isnat(_t).sum(), np.isnan(_t).sum(), _t.shape[0]
     return
 
 
@@ -701,6 +700,14 @@ def _(mo):
 def _(mo):
     mo.md(r"""
     #### 2.2. Applying this to our candidate towers
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    - Should apply whatever model we create to some non-candidate towers too to assess recall
     """)
     return
 
