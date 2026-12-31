@@ -1,6 +1,6 @@
 __all__ = [
     'FLUX_DIR', 'FLUXNET_DIR', 'TERN_DIR', 'AMERIFLUX_DIR',
-    'latest_fluxnet_snapshot_path', 'load_fluxnet_snapshot', 'get_fluxnet_site_dirs', 'FLUXNETSite'
+    'latest_fluxnet_snapshot_path', 'load_fluxnet_snapshot', 'get_fluxnet_sites', 'FLUXNETSite'
 ]
 
 import fluxnet_shuttle as shuttle
@@ -16,13 +16,14 @@ import datetime
 
 from eddy.util import DATA_DIR, logger_data
 from eddy.util import standardise_df
+from eddy.flux._fluxmet import format_fluxnet
 
 FLUX_DIR = DATA_DIR / 'flux'
 FLUXNET_DIR = FLUX_DIR / 'FLUXNET'
 TERN_DIR = FLUX_DIR / 'TERN'
 AMERIFLUX_DIR = FLUX_DIR / 'AmeriFlux'
 
-_dirs = [FLUX_DIR, FLUXNET_DIR, TERN_DIR, AMERIFLUX_DIR]
+_dirs = [FLUX_DIR, FLUXNET_DIR, FLUXNET_DIR / 'sites', TERN_DIR, AMERIFLUX_DIR]
 for _dir in _dirs:
     if not _dir.exists():
         os.makedirs(_dir)
@@ -83,44 +84,42 @@ async def load_fluxnet_snapshot(*, return_type: Literal['gdf', 'df', 'path'] = '
     return gpd.GeoDataFrame(out, geometry=gpd.points_from_xy(out['location_long'], out['location_lat'], crs = 'EPSG:4326'))
 
 
-def _find_local_fluxnet_site_files(sites: list[str], 
-                                   search_dir: pathlib.Path = FLUXNET_DIR / 'sites', 
-                                   return_type: Literal['folder', 'zip'] = 'folder'):
+def _find_local_fluxnet_site_files(sites: list[str], search_dir: pathlib.Path = FLUXNET_DIR / 'sites'):
     '''
-    Finds local FLUXNET site files in the specified directory. Returns a dictionary with two keys:
-    - 'found_paths': a dict mapping site ids to pathlib.Path objects for the found site files
+    Finds local FLUXNET site .zip files in the specified directory. Returns a dictionary with two keys:
+    - 'found_paths': a dict mapping site ids to the .zip file for each found site (the most recently modified, if there are several)
     - 'missing_sites': a list of site names that were not found in the directory
     '''
-    if return_type not in ['folder', 'zip']:
-        raise ValueError(f"Invalid return_type '{return_type}'. Must be one of 'folder' or 'zip'.")
     if not isinstance(search_dir, pathlib.Path):
         search_dir = pathlib.Path(search_dir)
     if not search_dir.is_dir():
         raise NotADirectoryError(f"Directory {search_dir} does not exist.")
 
-    out = {'found_paths': {}, 'missing_sites': []}
-    if return_type == 'folder':
-        out['found_paths'] = {site: search_dir / site for site in sites if (search_dir / site).is_dir()}
-    elif return_type == 'zip':
-        out['found_paths'] = {}
-        for site in sites:
-            out['found_paths'].update({site: search_dir / f for f in search_dir.iterdir() if site in f.stem and (search_dir / f).is_file() and f.suffix == '.zip'})
-    out['missing_sites'] = [site for site in sites if not any(site in f.stem for f in out['found_paths'].values())]
+    zips = {}
+    for f in search_dir.glob('*.zip'):
+        parts = f.stem.split('_')
+        if len(parts) > 1 and parts[1] in sites:
+            zips.setdefault(parts[1], []).append(f)
+    out = {'found_paths': {}, 'missing_sites': [site for site in sites if site not in zips]}
+    for site, files in zips.items():
+        if len(files) > 1:
+            logger_data.warning(f"MULTIPLE FILES FOUND FOR FLUXNET SITE - {site}: {[f.name for f in files]}. Using the most recently modified.")
+        out['found_paths'][site] = max(files, key=lambda f: f.stat().st_mtime)
     return out
 
-async def get_fluxnet_site_dirs(
+async def get_fluxnet_sites(
         sites:list[str]|str, *, 
         snapshot_filepath:pathlib.Path | Literal['latest'] = 'latest', 
         force_download:bool=False
     ) -> dict[str, 'FLUXNETSite'|None]:
     '''
-    Gets the paths of the folders containing FLUXNET site data for the specified sites. 
+    Gets the FLUXNETSite objects for the specified sites as a dict. 
     If the site files are not found locally, they will be downloaded from the FLUXNET snapshot file.
     Can be used to download latest data using `force_download=True`.
     
     Parameters
     ----------
-    sites : list of str or str
+    sites : str or list of str
         The site ids to load, or a single site id.
     snapshot_filepath : pathlib.Path or 'latest', optional
         The path to the FLUXNET snapshot file to use for downloading site files.
@@ -132,8 +131,8 @@ async def get_fluxnet_site_dirs(
         
     Returns
     -------
-    dict of str: pathlib.Path
-        A dictionary with site ids as keys and paths to the loaded or downloaded FLUXNET site
+    dict of str: FLUXNETSite or None
+        Keys are site IDs, values are FLUXNETSite objects. If a site could not be found or downloaded, the value will be None.
     '''
     if isinstance(sites, str):
         sites = [sites]
@@ -149,15 +148,13 @@ async def get_fluxnet_site_dirs(
             
 
     sites_dir = FLUXNET_DIR / 'sites'
-    if not os.path.isdir(sites_dir):
-        os.makedirs(sites_dir)
     
     if force_download:
         logger_data.info(f"FORCE DOWNLOADING FLUXNET SITE DATA - {sites}")
         sites_to_download = sites
         out = {}
     else:
-        search_results = _find_local_fluxnet_site_files(sites, search_dir = sites_dir, return_type = 'folder')
+        search_results = _find_local_fluxnet_site_files(sites, search_dir = sites_dir)
         if len(search_results['missing_sites']) > 0:
             logger_data.info(f"SITE DATA NOT FOUND LOCALLY - {search_results['missing_sites']}")
         sites_to_download = search_results['missing_sites']
@@ -177,33 +174,25 @@ async def get_fluxnet_site_dirs(
                 logger_data.warning(f"MULTIPLE FILES FOUND FOR FLUXNET SITE - {site} found in snapshot file: {candidate_files}. Using the first one.")
                 out[site] = sites_dir / candidate_files[0]
 
-    # extract zip files
-    for site_id, zip_file_or_folder in out.items():
-        if zip_file_or_folder is None:
-            continue  # skip if no file was found for this site
-        elif zip_file_or_folder.is_dir():
-            out[site_id] = FLUXNETSite.from_folder(zip_file_or_folder)
-        elif zip_file_or_folder.suffix == '.zip':
-            out[site_id] = FLUXNETSite.from_zip(zip_file_or_folder)
-        else:
-            logger_data.warning(f"UNEXPECTED FILE TYPE FOR FLUXNET SITE - {zip_file_or_folder} is not a .zip file or a directory. Skipping.")
-            out[site_id] = None
+    for site_id, zip_file in out.items():
+        if zip_file is not None:
+            out[site_id] = FLUXNETSite.from_zip(zip_file)
 
     return out
 
 
 class FLUXNETSite:
     '''
-    A FLUXNET site object that contains the site id, path to the site folder, and a methods to load the data.
+    A FLUXNET site object that contains the site id, path to the site's .zip file, and a methods to load the data.
     
     Attributes
     ----------
     site_id : str
         The site id of the FLUXNET site.
-    site_folder : pathlib.Path
-        The path to the folder containing the site data.
-    metadata_path : pathlib.Path
-        The path to the metadata file for the site.
+    zip_path : pathlib.Path or None
+        The path to the .zip file containing the site data. None if not downloaded.
+    metadata_file : str
+        The name of the metadata (BIF) file inside the .zip file.
     network_code : str
         The network code of the FLUXNET site.
     start_year : int
@@ -215,7 +204,7 @@ class FLUXNETSite:
     release_version : str
         The release version of the FLUXNET site data.
     data_available : bool
-        Whether the site folder exists and contains data files.
+        Whether the .zip file exists and contains data files.
     metadata : pandas.DataFrame
         The metadata file (BIF) for the site as a pandas DataFrame.
     bif : pandas.DataFrame
@@ -225,22 +214,22 @@ class FLUXNETSite:
     -------
     download(snapshot_filepath:pathlib.Path | Literal['latest']='latest', force_download:bool=False)
         Download the site data from the FLUXNET snapshot file.
-    from_folder(site_folder:pathlib.Path)
-        Create a FLUXNET site object from a folder containing the site data.
+    from_zip(zip_file:pathlib.Path)
+        Create a FLUXNET site object from a .zip file containing the site data.
         Class method, returning a new instance of the class.
     from_download(site_id:str, snapshot_filepath:pathlib.Path|Literal['latest']='latest', force_download:bool=False)
         Create a FLUXNET site object by downloading the site data from the FLUXNET snapshot file.
         Class method, returning a new instance of the class.
-    fluxmet(time_resolution: Literal['HH', 'DD', 'WW', 'YY'] ='HH')
+    fluxmet(time_resolution: Literal['HH', 'DD', 'WW', 'MM', 'YY'] ='HH', raw:bool=False)
         Load the continuous flux and meteorological data (FLUXMET) for the site at the specified time resolution.
-    bifvarinfo(time_resolution: Literal['HH', 'DD', 'WW', 'YY'] ='HH')
+    bifvarinfo(time_resolution: Literal['HH', 'DD', 'WW', 'MM', 'YY'] ='HH')
         Load the variable information (BIFVARINFO) for the site at the specified time resolution.
-    era5(time_resolution: Literal['HH', 'DD', 'WW', 'YY'] ='HH')
+    era5(time_resolution: Literal['HH', 'DD', 'WW', 'MM', 'YY'] ='HH', raw:bool=False)
         Load the ERA5 reanalysis data for the site at the specified time resolution.
     
     '''
 
-    def __init__(self, site_id:str):
+    def __init__(self, site_id:str, *, zip_path:pathlib.Path|None=None):
         '''
         Create a FLUXNET site object.
 
@@ -249,6 +238,9 @@ class FLUXNETSite:
         site_id : str
             The site id of the FLUXNET site to load. Must be a valid site id in the latest 
             FLUXNET snapshot file.
+        zip_path : pathlib.Path or None, optional
+            The .zip file containing the site data. If None (default), the site's .zip file in
+            `FLUXNET_DIR / 'sites'` is used.
         '''
 
         latest_snapshot = pd.read_csv(latest_fluxnet_snapshot_path())
@@ -257,29 +249,31 @@ class FLUXNETSite:
 
         self.site_id = site_id
         self.id = site_id  # alias for self.site_id
-        self.site_folder = FLUXNET_DIR / 'sites' / site_id
+        if zip_path is None:
+            zip_path = _find_local_fluxnet_site_files([site_id])['found_paths'].get(site_id)
+        self.zip_path = None if zip_path is None else pathlib.Path(zip_path)
         if not self.data_available:
-            warnings.warn(f"Data for site '{site_id}' not found in {self.site_folder}. Try downloading with `await site.download()`.")
+            warnings.warn(f"Data for site '{site_id}' not found in {FLUXNET_DIR / 'sites'}. Try downloading with `await site.download()`.")
         else:
             self.__finish_init__()  # initialise metadata if data is available
 
     def __finish_init__(self):
         '''Initialisation to occur after data has been made available.'''
-        if not self.data_available:
-            raise FileNotFoundError(f"No data files found for site '{self.site_id}' in folder '{self.site_folder}'. Try downloading with `await site.download()`.")
-        self.metadata_path = next(self.site_folder.glob(f'*_BIF_*'), None)  # only one BIF file per site
-        if self.metadata_path is None:
-            raise FileNotFoundError(f"No metadata file found for site '{self.site_id}' in folder '{self.site_folder}'.")
+        self._require_data()
+        self.metadata_file = next((n for n in self._members() if '_BIF_' in n), None)  # only one BIF file per site
+        if self.metadata_file is None:
+            raise FileNotFoundError(f"No metadata file found for site '{self.site_id}' in '{self.zip_path}'.")
 
         # extract metadata from the filename
-        self.network_code = self.metadata_path.stem.split('_')[0]
+        parts = pathlib.PurePosixPath(self.metadata_file).stem.split('_')
+        self.network_code = parts[0]
 
-        yrs = self.metadata_path.stem.split('_')[4].split('-')
+        yrs = parts[4].split('-')
         self.start_year = int(yrs[0])
         self.end_year = int(yrs[1])
 
-        self.oneflux_version = self.metadata_path.stem.split('_')[5]
-        self.release_version = self.metadata_path.stem.split('_')[6]
+        self.oneflux_version = parts[5]
+        self.release_version = parts[6]
         return self  # return self to allow for method chaining
     
     async def download(self, snapshot_filepath:pathlib.Path | Literal['latest'] = 'latest', force_download:bool=False):
@@ -297,9 +291,10 @@ class FLUXNETSite:
             If True, forces a download of the specified FLUXNET site files even if they are already present on disk. 
             Default is False.
         '''
-        out = await get_fluxnet_site_dirs(self.site_id, snapshot_filepath=snapshot_filepath, force_download=force_download)
+        out = await get_fluxnet_sites(self.site_id, snapshot_filepath=snapshot_filepath, force_download=force_download)
         if self.site_id not in out or out[self.site_id] is None:
             raise FileNotFoundError(f"Could not download site data for site '{self.site_id}'.")
+        self.zip_path = out[self.site_id].zip_path
         self.__finish_init__()
         return self  # return self to allow for method chaining
 
@@ -326,36 +321,9 @@ class FLUXNETSite:
             bif_file = next((f for f in zip_ref.namelist() if '_BIF_' in f), None)
             if bif_file is None:
                 raise FileNotFoundError(f"No BIF file found in .zip file {zip_file}.")
-            site_id = bif_file.split('_')[1]
-            zip_ref.extractall(FLUXNET_DIR / 'sites' / site_id)  # extract to the sites folder
+            site_id = pathlib.PurePosixPath(bif_file).name.split('_')[1]
 
-        return cls(site_id)
-
-    @classmethod
-    def from_folder(cls, site_folder:pathlib.Path) -> 'FLUXNETSite':
-        '''
-        Create a FLUXNET site object from a folder containing the site data. The folder must contain a BIF file.
-
-        Parameters
-        ----------
-        site_folder : pathlib.Path
-            The path to the folder containing the site data.
-        
-        Returns
-        -------
-        FLUXNETSite
-        '''
-        if not isinstance(site_folder, pathlib.Path):
-            site_folder = pathlib.Path(site_folder)
-        if not site_folder.is_dir():
-            raise NotADirectoryError(f"Directory {site_folder} does not exist.")
-        
-        bif_file = next(site_folder.glob(f'*_BIF_*'), None)
-        if bif_file is None:
-            raise FileNotFoundError(f"No BIF file found in directory {site_folder}.")
-        
-        site_id = bif_file.stem.split('_')[1]
-        return cls(site_id)
+        return cls(site_id, zip_path=zip_file)
 
     @classmethod
     async def from_download(cls, site_id:str, snapshot_filepath:pathlib.Path | Literal['latest'] = 'latest', force_download:bool=False) -> 'FLUXNETSite':
@@ -379,10 +347,10 @@ class FLUXNETSite:
         -------
         FLUXNETSite
         '''
-        out = await get_fluxnet_site_dirs(site_id, snapshot_filepath=snapshot_filepath, force_download=force_download)
+        out = await get_fluxnet_sites(site_id, snapshot_filepath=snapshot_filepath, force_download=force_download)
         if site_id not in out or out[site_id] is None:
             raise FileNotFoundError(f"Could not download site data for site '{site_id}'.")
-        return cls(site_id)
+        return out[site_id]
 
     @classmethod
     def multiple(cls, site_ids:list[str]) -> tuple['FLUXNETSite']:
@@ -401,49 +369,55 @@ class FLUXNETSite:
         '''
         return tuple([cls(site_id) for site_id in site_ids])
 
+    # --- reading and checking data -----------------------------------------------------------------
     @property
     def data_available(self) -> bool:
-        '''Check if the site folder exists and contains data files.'''
-        if not self.site_folder.exists():
+        '''Check if the site's .zip file exists and contains data files.'''
+        if self.zip_path is None or not self.zip_path.is_file():
             return False
-        data_files = list(self.site_folder.glob(f'*_FLUXNET_*'))
-        return len(data_files) > 0
+        return any('_FLUXNET_' in n for n in self._members())
 
-    @property
-    def metadata(self) -> pd.DataFrame:
-        '''The metadata file (BIF) for the site as a pandas DataFrame.'''
+    def _require_data(self):
         if not self.data_available:
-            raise FileNotFoundError(f"No data files found for site '{self.site_id}' in folder '{self.site_folder}'. Try downloading with `await site.download()`.")
-        return pd.read_csv(self.metadata_path)
+            raise FileNotFoundError(f"No data files found for site '{self.site_id}' (zip_path={self.zip_path}). Try downloading with `await site.download()`.")
 
-    @property
-    def bif(self) -> pd.DataFrame:
-        '''The BIF file for the site as a pandas DataFrame. Wrapper for self.metadata.'''
-        return self.metadata
+    def _members(self) -> list[str]:
+        '''The names of the files inside the site's .zip file.'''
+        with zipfile.ZipFile(self.zip_path) as zf:
+            return zf.namelist()
 
-    def _data_file_path(self, 
-                        data_type:Literal['FLUXMET', 'BIF', 'BIFLUX', 'BIFMET', 'BIFLUXMET'], 
-                        time_resolution: Literal['HH', 'DD', 'WW', 'YY'] = 'HH'
-                        ) -> pathlib.Path:
+    def _read_csv(self, member:str) -> pd.DataFrame:
+        '''Read a CSV file inside the site's .zip file.'''
+        self._require_data()
+        with zipfile.ZipFile(self.zip_path) as zf:
+            try:
+                with zf.open(member) as f:
+                    return pd.read_csv(f)
+            except UnicodeDecodeError:  # BIFVARINFO files coarser than HH are Latin-1
+                with zf.open(member) as f:
+                    return pd.read_csv(f, encoding='latin-1')
+
+    def _data_file_name(self, 
+                        data_type:Literal['FLUXMET', 'BIF', 'BIFVARINFO', 'ERA5'], 
+                        time_resolution: Literal['HH', 'DD', 'WW', 'MM', 'YY'] = 'HH'
+                        ) -> str:
         '''
-        Get the path to the data file for the specified data type and time resolution.
+        Get the name of the data file inside the site's .zip file for the specified data type and time resolution.
 
         Parameters
         ----------
         data_type : str
-            The type of data to load. Must be one of 'FLUXMET', 'BIF', 'BIFLUX', 'BIFMET', 'BIFLUXMET'.
-        time_resolution : Literal['HH', 'DD', 'WW', 'YY'], optional
+            The type of data to load. Must be one of 'FLUXMET', 'BIF', 'BIFVARINFO', or 'ERA5'.
+        time_resolution : Literal['HH', 'DD', 'WW', 'MM', 'YY'], optional
             The time resolution of the data to load. Must be one of 'HH' (half-hourly), 'DD' (daily), 
-            'WW' (weekly), or 'YY' (yearly). Default is 'HH'.
+            'WW' (weekly), 'MM' (monthly) or 'YY' (yearly). Default is 'HH'.
 
         Returns
         -------
-        pathlib.Path
-            The path to the data file.
+        str
+            The name of the data file inside the .zip file.
         '''
-
-        if not self.data_available:
-            raise FileNotFoundError(f"No data files found for site '{self.site_id}' in folder '{self.site_folder}'. Try downloading with `await site.download()`.")
+        self._require_data()
 
         data_type = data_type.upper()
         time_resolution = time_resolution.upper()
@@ -454,50 +428,109 @@ class FLUXNETSite:
 
         if data_type not in ['FLUXMET', 'BIFVARINFO', 'ERA5', 'BIF']:
             raise ValueError(f"Invalid data_type '{data_type}'. Must be one of 'FLUXMET', 'BIFVARINFO', 'ERA5', or 'BIF'.")
-        if time_resolution not in ['HH', 'DD', 'WW', 'YY']:
-            raise ValueError(f"Invalid time_resolution '{time_resolution}'. Must be one of 'HH', 'DD', 'WW', or 'YY'.")
+        if time_resolution not in ['HH', 'DD', 'WW', 'MM', 'YY']:
+            raise ValueError(f"Invalid time_resolution '{time_resolution}'. Must be one of 'HH', 'DD', 'WW', 'MM' or 'YY'.")
 
         if data_type == 'BIF':
-            return self.metadata_path
+            return self.metadata_file
         
-        # find the file in the site folder
-        file_name = f'{self.network_code}_{self.site_id}_FLUXNET_{data_type}_{time_resolution}_{self.start_year}-{self.end_year}_{self.oneflux_version}_{self.release_version}.csv'
-        if not (self.site_folder / file_name).exists():
-            raise FileNotFoundError(f"No {data_type} file found for site '{self.site_id}' with time resolution '{time_resolution}' in folder '{self.site_folder}'.\nExpected file name: '{file_name}'")
-        return self.site_folder / file_name
+        # the year range differs between products (ERA5 covers more years than the site data)
+        prefix = f'{self.network_code}_{self.site_id}_FLUXNET_{data_type}_{time_resolution}_'
+        suffix = f'_{self.oneflux_version}_{self.release_version}.csv'
+        file_name = next((n for n in self._members() if n.startswith(prefix) and n.endswith(suffix)), None)
+        if file_name is None:
+            raise FileNotFoundError(f"No {data_type} file found for site '{self.site_id}' with time resolution '{time_resolution}' in '{self.zip_path}'.\nExpected a file name matching '{prefix}*{suffix}'")
+        return file_name
 
-    def fluxmet(self, time_resolution: Literal['HH', 'DD', 'WW', 'YY'] = 'HH'):
+    # --- Metadata and variable info -----------------------------------------------------------------
+    @classmethod
+    def fluxnet_vars(cls, drop_section_headers:bool=True) -> pd.DataFrame:
+        '''
+        Load the FLUXNET variable information file (fluxnet_variables.csv) as a pandas DataFrame.
+
+        Parameters
+        ----------
+        drop_section_headers : bool, optional
+            If True, drops the section header rows from the DataFrame. Default is True.
+        
+        Returns
+        -------
+        pandas.DataFrame
+            The FLUXNET variable information as a pandas DataFrame.
+        '''  # TODO: download fluxnet_variables.csv if not found locally - need to find source
+        df = pd.read_csv(FLUXNET_DIR / 'fluxnet_variables.csv', index_col=0)
+        if drop_section_headers:
+            df.dropna(how='any', inplace=True)
+        return df
+
+    @property
+    def data_policy_and_license(self) -> str:
+        '''The contents of the data policy file (DATA_POLICY_LICENSE_AND_INSTRUCTIONS.txt) for the site as a string.'''
+        self._require_data()
+        with zipfile.ZipFile(self.zip_path) as zf:
+            return zf.read('DATA_POLICY_LICENSE_AND_INSTRUCTIONS.txt').decode()
+
+    @property
+    def metadata(self) -> pd.DataFrame:
+        '''The metadata file (BIF) for the site as a pandas DataFrame.'''
+        df = self._read_csv(self.metadata_file)
+        df[['VARIABLE_GROUP', 'VARIABLE']] = df[['VARIABLE_GROUP', 'VARIABLE']].astype('category')
+        return df.set_index(['SITE_ID', 'GROUP_ID'])
+
+    @property
+    def bif(self) -> pd.DataFrame:
+        '''The BIF file for the site as a pandas DataFrame. Wrapper for self.metadata.'''
+        return self.metadata
+
+    def bifvarinfo(self, time_resolution: Literal['HH', 'DD', 'WW', 'MM', 'YY'] = 'HH'):
+        '''
+        Load the variable information (BIFVARINFO) for the site.
+        '''
+        df = self._read_csv(self._data_file_name('BIFVARINFO', time_resolution))
+        df[['VARIABLE_GROUP', 'VARIABLE']] = df[['VARIABLE_GROUP', 'VARIABLE']].astype('category')
+        return df
+
+    # --- Data loading methods -----------------------------------------------------------------
+    def fluxmet(self, time_resolution: Literal['HH', 'DD', 'WW', 'MM', 'YY'] = 'HH', *, raw: bool = False) -> pd.DataFrame:
         '''
         Load the continuous flux and meteorological data (FLUXMET) for the site at 
         the specified time resolution.
 
         Parameters
         ----------
-        time_resolution : Literal['HH', 'DD', 'WW', 'YY'], optional
+        time_resolution : Literal['HH', 'DD', 'WW', 'MM', 'YY'], optional
             The time resolution of the data to load. Must be one of 'HH' (half-hourly), 'DD' (daily), 
-            'WW' (weekly), or 'YY' (yearly). Default is 'HH'.
+            'WW' (weekly), 'MM' (monthly) or 'YY' (yearly). Default is 'HH'.
+        raw : bool, optional
+            If True, return the CSV as stored. If False (default), missing values (-9999) are NaN and
+            the timestamps are one `TIMESTAMP` column: a `pd.Period`, or a `pd.Interval` for 'WW'.
+        
+        Returns
+        -------
+        pandas.DataFrame
+            The FLUXMET data, formatted according to `raw`.
         '''
-        csv_path = self._data_file_path('FLUXMET', time_resolution)
-        return pd.read_csv(csv_path)
+        df = self._read_csv(self._data_file_name('FLUXMET', time_resolution))
+        return df if raw else format_fluxnet(df, time_resolution)
 
-    def bifvarinfo(self, time_resolution: Literal['HH', 'DD', 'WW', 'YY'] = 'HH'):
-        '''
-        Load the variable information (BIFVARINFO) for the site.
-        '''
-        csv_path = self._data_file_path('BIFVARINFO', time_resolution)
-        return pd.read_csv(csv_path)
-
-    def era5(self, time_resolution: Literal['HH', 'DD', 'WW', 'YY'] = 'HH'):
+    def era5(self, time_resolution: Literal['HH', 'DD', 'WW', 'MM', 'YY'] = 'HH', *, raw: bool = False) -> pd.DataFrame:
         '''
         Load the ERA5 reanalysis data for the site at the specified time resolution.
-        '''
-        csv_path = self._data_file_path('ERA5', time_resolution)
-        return pd.read_csv(csv_path)
 
-    @property
-    def data_policy_and_license(self) -> str:
-        '''The contents of the data policy file (DATA_POLICY_LICENSE_AND_INSTRUCTIONS.txt) for the site as a string.'''
-        return (self.site_folder / 'DATA_POLICY_LICENSE_AND_INSTRUCTIONS.txt').read_text()
+        Parameters
+        ----------
+        time_resolution : Literal['HH', 'DD', 'WW', 'MM', 'YY'], optional
+            The time resolution of the data to load. Default is 'HH'.
+        raw : bool, optional
+            If True, return the CSV as stored. If False (default), formatted as in `fluxmet`.
+
+        Returns
+        -------
+        pandas.DataFrame
+            The ERA5 data, formatted according to `raw`.
+        '''
+        df = self._read_csv(self._data_file_name('ERA5', time_resolution))
+        return df if raw else format_fluxnet(df, time_resolution)
 
     def __repr__(self):
         return self.__str__()
