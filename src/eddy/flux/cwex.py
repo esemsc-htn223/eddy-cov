@@ -13,12 +13,16 @@ from matplotlib_scalebar.scalebar import ScaleBar
 import os
 import pathlib
 import warnings
-from typing import Literal, Iterator
+import zipfile
+from typing import Literal, Iterator, Tuple, Callable
 
 from eddy.util import smallest_file, var_metadata, average_over_time, standardise_df
 from eddy.wind import WindProfile, get_profile, anchored_direction
 from eddy.wind.data import get_dataset, wind_at_points, DATASETS, ERA5
 from eddy.flux._flux import CovarianceAccumulator, WakeCandidates, in_wake, wake_half_angle
+from eddy.flux._flux import block_statistics, ssitc_flag, surface_fluxes, despike as despike_samples
+from eddy.flux._fluxmet import (RESOLUTIONS, HH_COLUMNS, resolution_code, aggregate, sw_in_pot, night_flag,
+                                era_halfhourly, debias_era, fill_from_era, timestamp_codes)
 from eddy.flux.data import FLUX_DIR
 
 NCAR_DIR = FLUX_DIR / 'NCAR'
@@ -72,6 +76,8 @@ class CWEX:
         Measurement heights of the two wind instruments.
     turbine_hub_height_m, turbine_rotor_diameter_m : float
         Turbine geometry, so the rotor spans the hub height plus or minus half the diameter.
+    utc_offset_h : float
+        Hours from UTC to local standard time, used for the `fluxmet` timestamps.
     canopy_height_m, displacement_height_m : float
         Maize canopy height and the zero-plane displacement derived from it, used when
         extrapolating wind through the surface layer.
@@ -82,6 +88,8 @@ class CWEX:
         Read a timeseries variable from the files - either the full time series or a window.
     time_axis(...)
         The time values for a window.
+    fluxmet(time_resolution, ...)
+        Flux and meteorological data in the format of `FLUXNETSite.fluxmet`, one table per station.
     tke(...)
         Estimated turbulent kinetic energy from the sonic anemometer components.
     wind(...)
@@ -125,6 +133,7 @@ class CWEX:
 
     sonic_height_m = 4.5
     vane_height_m = 10.0
+    utc_offset_h = -6.0  # local standard time (CST)
     canopy_height_m = 2.5  # mature maize; the crop grew from ~1 m in late June to ~2.7 m by August
     displacement_height_m = 1.7  # 0.67 * canopy height
 
@@ -169,6 +178,7 @@ class CWEX:
             self.n_stations = ds.dimensions['station'].size
             self.n_samples = ds.dimensions['sample'].size
             self.variables = tuple(v for v in ds.variables if v not in ds.dimensions)
+            self.timeseries_vars = tuple(v for v in self.variables if 'time' in ds.variables[v].dimensions)
             self._var_dims = {v: ds.variables[v].dimensions for v in ds.variables}
 
         self._time = None  # will store cached time values
@@ -673,6 +683,332 @@ class CWEX:
         if time_averaging is not None:
             times, _ = average_over_time(times, times.astype('int64').astype(np.float64), time_averaging)
         return times
+
+    def fluxmet(
+            self,
+            time_resolution: Literal['HH', 'DD', 'WW', 'MM', 'YY'] = 'HH',
+            *,
+            station: int|str = 'all',
+            t_min: np.datetime64|None = None,
+            t_max: np.datetime64|None = None,
+            extended: bool = False,
+            ssitc_filter: bool = True,
+            despike: Literal['mad', 'diag']|None = 'mad',
+            era_debias: Literal['linear']|Callable|None = 'linear',
+            derived_quantities: dict[str, Callable[[pd.DataFrame], pd.Series]]|None = None,
+            agg_funcs: dict[str, tuple[str, str|Callable]]|None = None,
+            force: bool = False
+        ) -> dict[str, pd.DataFrame]:
+        '''
+        Load the flux and meteorological data of each station in the format of `FLUXNETSite.fluxmet`,
+        computed from the sonic anemometer and gas analyser data. 
+        Returns dataframes whose columns are a subset of those in the FLUXNET data, plus 
+        additional columns from `extended`, `derived_quantities` and `agg_funcs`.
+
+        Parameters
+        ----------
+        time_resolution : {'HH', 'DD', 'WW', 'MM', 'YY'}, optional
+            The resolution, as a FLUXNET code or its pandas frequency (e.g. '30min'). Defaults to 'HH'.
+        station : int or str, optional
+            The station to return data for, either as a 1-based index or station name. If 'all' (default),
+            returns data for every station.
+        t_min, t_max : np.datetime64 or None, optional
+            Bounds on the half-hours to include in UTC. If None (default), no bounds are applied.
+        extended : bool, optional
+            If True, add columns that FLUXNET does not provide: TAU, U_SIGMA, V_SIGMA, W_SIGMA, T_SONIC,
+            T_SONIC_SIGMA, MO_LENGTH, ZL, the H/LE/FC/TAU_SSITC_TEST flags, TKE, TI (U_SIGMA / WS),
+            W_SKEW, W_KURT, U_SKEW, U_KURT, W_ITS (integral time scale of w, s) and WS_SHEAR_ALPHA
+            (power-law exponent between the sonic anemometer and the 10 m vane). Defaults to False.
+        ssitc_filter : bool, optional
+            If True (default), apply the steady-state and integral turbulence filter: 
+            H_F_MDS, LE_F_MDS and NEE_VUT_REF are set to NaN where their steady-state and
+            integral turbulence flag (Mauder & Foken 2004) is 2.
+        despike : {'mad', 'diag'} or None, optional
+            How bad high-rate samples are removed before computing statistics: 'diag' removes samples
+            flagged by the instrument diagnostics (and meteorological values outside physical limits),
+            'mad' (default) also removes samples more than 6 robust standard deviations from the half-hour
+            median. None keeps every sample.
+        era_debias : 'linear', callable or None, optional
+            The `method` passed to `eddy.flux.debias_era` for the *_ERA columns, fitted against each
+            station's measurements of TA, VPD, PA and WS (SW_IN, LW_IN and P are passed without
+            measurements). Defaults to 'linear'.
+        derived_quantities : dict of str to callable, optional
+            Extra sample-level columns, as {name: function}. Each function takes one station's samples
+            as a DataFrame (the columns of `timeseries_vars` after despiking, with record-rate variables
+            repeated to the sample rate, plus 'time' and 'TIMESTAMP') and returns a Series.
+        agg_funcs : dict of str to tuple, optional
+            Extra half-hourly columns, as {name: (column, function)}, passed to
+            `DataFrame.groupby('TIMESTAMP').agg`. The columns may include `derived_quantities`. If None
+            and `derived_quantities` is given, each derived quantity is averaged.
+        force : bool, optional
+            If True, recompute the stored half-hourly statistics. Defaults to False.
+
+        Returns
+        -------
+        dict of str to pandas.DataFrame
+            One table per station, keyed by station name.
+
+        Notes
+        -----
+        Known differences from the FLUXNET (ONEFlux) files:
+
+        - **Processing**: double rotation and block averaging over each half-hour, with the `despike`
+          methods above. Sites use their own processing (often EddyPro, sometimes planar fit, linear
+          detrending or the Vickers & Mahrt 1997 despiking).
+        - **No spectral corrections**: Sites usually apply spectral corrections (Moncrieff 1997, Massman 2000), which
+          typically raises H, LE and NEE by a few to 15 % for open-path systems.
+        - **Missing gas analysers**: Only NCAR1 and NCAR3 have a gas analyser. At NCAR2 and NCAR4, LE_F_MDS, CO2_F_MDS and
+          NEE_VUT_REF are NaN, and H_F_MDS is the buoyancy flux (no humidity correction).
+        - **NEE_VUT_REF**: NEE_VUT_REF is the WPL-corrected CO2 flux, with no storage term and no u* filtering. FLUXNET's
+          measured NEE has had low-u* half-hours removed.
+        - **_F_MDS Gap-filling**: `_F_MDS` columns are measured values only (QC 0) or NaN. FLUXNET gap-fills them with MDS.
+        - **Heights**: TA, RH, VPD and PA come from the 2 m sensors, below the sonic anemometers (4.5 m).
+        - **CO2_F_MDS**: CO2_F_MDS is the dry-air mole fraction from the open-path gas analyser's density.
+        - **ERA5**: `_ERA` columns come from the nearest ERA5 grid cell, interpolated to half-hours as FLUXNET does
+          (checked against DE-RuC, July 2018: correlation 1.000 for TA, VPD, PA, WS, LW_IN and P, 0.996
+          for SW_IN). FLUXNET's are one hour later than ERA5's own timing; CWEX keeps ERA5's timing until
+          it is known whether the offset is a ONEFlux convention or a summer-time (DST) shift.
+        - **Debiasing**: The 'linear' debiasing is fitted on the experiment's two months only; FLUXNET fits each site's
+          whole record. SW_IN, LW_IN and P have no measurements to fit against, so `SW_IN_F`, `LW_IN_F`
+          and `P_F` are raw ERA5 (QC 2).
+        - **Potential incoming shortwave radiation**: SW_IN_POT is within about 3 W m-2 (RMS) of FLUXNET's, and NIGHT agrees for 99.96 % of half-hours.
+        - **Partial days**: At coarser resolutions, days cut short by `t_min`, `t_max` or the ends of the experiment use only
+          the half-hours present. This affects their means, `_QC` fractions, NIGHT_D and P totals.
+        '''
+        code = resolution_code(time_resolution)
+        for name, bound in (('t_min', t_min), ('t_max', t_max)):
+            if bound is not None and not isinstance(bound, np.datetime64):
+                raise TypeError(f"{name} must be a numpy.datetime64 object or None, got {type(bound)}.")
+        index = self._station_index(station)
+        labels = list(self.stations) if isinstance(index, slice) else [self.stations[index]]
+
+        core = self._fluxmet_core(despike=despike, force=force)
+        towers = self.towers.to_crs('EPSG:4326')
+        window = None if t_min is None and t_max is None else self._fluxmet_window(t_min, t_max)
+        extras = None
+        if derived_quantities or agg_funcs:
+            extras = self._fluxmet_extras(derived_quantities, agg_funcs, despike=despike, labels=labels,
+                                          t_min=t_min, t_max=t_max)
+
+        out = {}
+        for label in labels:
+            df = core[label].copy()
+            if ssitc_filter:
+                for flux, flag in (('H_F_MDS', 'H_SSITC_TEST'), ('LE_F_MDS', 'LE_SSITC_TEST'), ('NEE_VUT_REF', 'FC_SSITC_TEST')):
+                    discard = df[flag] == 2
+                    df.loc[discard, [flux, f'{flux}_QC']] = np.nan
+
+            lat, lon = float(towers.loc[label].geometry.y), float(towers.loc[label].geometry.x)
+            df = self._fluxmet_add_era(df, lat=lat, lon=lon, method=era_debias)
+            start = df['TIMESTAMP'].dt.start_time
+            df.insert(df.columns.get_loc('SW_IN_ERA'), 'SW_IN_POT', sw_in_pot(start, lat, lon, self.utc_offset_h))
+            df['NIGHT'] = night_flag(df['SW_IN_POT'])
+
+            if window is not None:
+                df = df[window(df['TIMESTAMP'])]
+            columns = [c for c in HH_COLUMNS if c in df.columns]
+            if extended:
+                columns += list(self._EXTENDED_COLUMNS)
+            df = df[columns]
+            if extras is not None:
+                df = df.join(extras[label], on='TIMESTAMP')
+
+            out[label] = aggregate(df.reset_index(drop=True), code)
+        return out
+
+    _EXTENDED_COLUMNS = (
+        'TAU', 'U_SIGMA', 'V_SIGMA', 'W_SIGMA', 'T_SONIC', 'T_SONIC_SIGMA', 'MO_LENGTH', 'ZL',
+        'H_SSITC_TEST', 'LE_SSITC_TEST', 'FC_SSITC_TEST', 'TAU_SSITC_TEST',
+        'TKE', 'TI', 'W_SKEW', 'W_KURT', 'U_SKEW', 'U_KURT', 'W_ITS', 'WS_SHEAR_ALPHA',
+    )
+    _BLOCK = np.timedelta64(30, 'm')
+    _PLAUSIBLE = {'T_2m': (-40, 50), 'T_10m': (-40, 50), 'RH_2m': (0, 105), 'RH_10m': (0, 105),
+                  'P_2m': (800, 1100), 'U_10m': (-50, 50), 'V_10m': (-50, 50)}
+
+    def _fluxmet_window(self, t_min: np.datetime64|None, t_max: np.datetime64|None) -> Callable:
+        '''A function selecting the half-hours (a `TIMESTAMP` column in local standard time) whose UTC start lies in a window.'''
+        offset = pd.Timedelta(hours=self.utc_offset_h)
+
+        def select(timestamp: pd.Series) -> pd.Series:
+            start = timestamp.dt.start_time - offset
+            keep = pd.Series(True, index=timestamp.index)
+            if t_min is not None:
+                keep &= start >= pd.Timestamp(t_min)
+            if t_max is not None:
+                keep &= start <= pd.Timestamp(t_max)
+            return keep
+        return select
+
+    def _fluxmet_blocks(self, despike: str|None, *, t_min=None, t_max=None) -> Iterator[tuple[np.ndarray, dict]]:
+        '''
+        Walk the files, yielding the UTC start of each half-hour in a file and the file's variables
+        arranged as (n_blocks, n_records, ...) for record-rate variables or (n_blocks, n_samples, n_stations)
+        for sample-rate variables, with bad samples removed as `fluxmet` describes for `despike`.
+        '''
+        records_per_block = int(self._BLOCK / np.timedelta64(1, 's'))
+        records_per_file = int(self.file_duration / np.timedelta64(1, 's'))
+        n_blocks = records_per_file // records_per_block
+        sample_vars = [v for v in self.timeseries_vars if 'sample' in self._var_dims[v]]
+        record_vars = [v for v in self.timeseries_vars if 'sample' not in self._var_dims[v]]
+
+        for file_path, file_start in zip(self.files, self.file_start_times):
+            block_starts = file_start + np.arange(n_blocks) * self._BLOCK
+            if t_min is not None and block_starts[-1] < t_min or t_max is not None and block_starts[0] > t_max:
+                continue
+            with Dataset(file_path) as ds:
+                slot = ((self._file_times(ds, file_start) - file_start) // np.timedelta64(1, 's')).astype(np.int64)
+                inside = (slot >= 0) & (slot < records_per_file)
+                arrays = {}
+                for name in sample_vars + record_vars:
+                    values = self.file_timeseries(ds, name, return_type='data_with_nan').astype(np.float64)
+                    dense = np.full((records_per_file,) + values.shape[1:], np.nan)
+                    dense[slot[inside]] = values[inside]
+                    if name in sample_vars:
+                        arrays[name] = dense.reshape(n_blocks, records_per_block * self.n_samples, self.n_stations)
+                    else:
+                        arrays[name] = dense.reshape(n_blocks, records_per_block, self.n_stations)
+
+            diag, lidiag = arrays['diagbits_4_5m'], arrays['lidiag_4_5m']
+            sonic_bad = np.isfinite(diag) & (diag != 0)
+            gas_bad = sonic_bad | (np.isfinite(lidiag) & ((np.nan_to_num(lidiag).astype(np.int64) & 0xF0) != 0xF0))
+            for name in ('u_4_5m', 'v_4_5m', 'w_4_5m', 'tc_4_5m'):
+                arrays[name] = despike_samples(arrays[name], despike, bad=sonic_bad)
+            for name in ('h2o_4_5m', 'co2_4_5m'):
+                arrays[name] = despike_samples(arrays[name], despike, bad=gas_bad)
+            for name, (low, high) in self._PLAUSIBLE.items():
+                values = arrays[name]
+                arrays[name] = despike_samples(values, despike, bad=(values < low) | (values > high))
+            yield block_starts, arrays
+
+    def _fluxmet_core(self, *, despike: str|None, force: bool = False) -> dict[str, pd.DataFrame]:
+        '''
+        The half-hourly statistics of each station over the whole experiment, before the SSITC filter
+        and the reanalysis columns, stored as one CSV per station in `dir_path / 'fluxmet'`.
+        '''
+        path = self.dir_path / 'fluxmet' / f'cwex_fluxmet_HH_{despike or "none"}.zip'
+        if path.exists() and not force:
+            with zipfile.ZipFile(path) as zf:
+                tables = {label: pd.read_csv(zf.open(f'{label}.csv')) for label in self.stations}
+            for df in tables.values():
+                df['TIMESTAMP'] = pd.to_datetime(df['TIMESTAMP'].astype(str), format='%Y%m%d%H%M').dt.to_period(RESOLUTIONS['HH'])
+            return tables
+
+        lat = float(self.towers.to_crs('EPSG:4326').geometry.y.mean())
+        z = self.sonic_height_m - self.displacement_height_m
+        log_heights = np.log((self.vane_height_m - self.displacement_height_m) / z)
+        rows = {label: [] for label in self.stations}
+
+        for block_starts, a in self._fluxmet_blocks(despike):
+            stats = block_statistics(
+                a['u_4_5m'], a['v_4_5m'], a['w_4_5m'], a['tc_4_5m'],
+                {'h2o': a['h2o_4_5m'], 'co2': a['co2_4_5m']},
+                sample_interval_s=1.0 / self.n_samples,
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)  # empty blocks
+                ta, rh, pa = (np.nanmean(a[v], axis=1) for v in ('T_2m', 'RH_2m', 'P_2m'))
+                ws_10 = np.hypot(np.nanmean(a['U_10m'], axis=1), np.nanmean(a['V_10m'], axis=1))
+            pa = pa / 10.0
+            es = 6.112 * np.exp(17.62 * ta / (243.12 + ta))
+            e = es * rh / 100.0
+            fluxes = surface_fluxes(stats, pressure_kpa=pa, vapour_pressure_hpa=e)
+
+            sigma_w = np.sqrt(stats['w_var'])
+            zl = z / fluxes['MO_LENGTH']
+            flag = dict(sigma_w=sigma_w, u_star=fluxes['USTAR'], zl=zl, latitude=lat)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                columns = {
+                    'TA_F_MDS': ta, 'VPD_F_MDS': es - e, 'PA': pa,
+                    'WS': stats['speed'], 'WD': stats['direction'], 'USTAR': fluxes['USTAR'], 'RH': rh,
+                    'CO2_F_MDS': fluxes['CO2'], 'LE_F_MDS': fluxes['LE'], 'H_F_MDS': fluxes['H'],
+                    'NEE_VUT_REF': fluxes['NEE'],
+                    'TAU': fluxes['TAU'],
+                    'U_SIGMA': np.sqrt(stats['u_var']), 'V_SIGMA': np.sqrt(stats['v_var']), 'W_SIGMA': sigma_w,
+                    'T_SONIC': stats['ts_bar'], 'T_SONIC_SIGMA': np.sqrt(stats['ts_var']),
+                    'MO_LENGTH': fluxes['MO_LENGTH'], 'ZL': zl,
+                    'H_SSITC_TEST': ssitc_flag(stats['wts'], stats['wts_sub'], **flag),
+                    'LE_SSITC_TEST': ssitc_flag(stats['wh2o'], stats['wh2o_sub'], **flag),
+                    'FC_SSITC_TEST': ssitc_flag(stats['wco2'], stats['wco2_sub'], **flag),
+                    'TAU_SSITC_TEST': ssitc_flag(stats['uw'], stats['uw_sub'], **flag),
+                    'TKE': 0.5 * (stats['u_var'] + stats['v_var'] + stats['w_var']),
+                    'TI': np.sqrt(stats['u_var']) / stats['speed'],
+                    'W_SKEW': stats['w_skew'], 'W_KURT': stats['w_kurt'],
+                    'U_SKEW': stats['u_skew'], 'U_KURT': stats['u_kurt'],
+                    'W_ITS': stats['w_its'],
+                    'WS_SHEAR_ALPHA': np.log(ws_10 / stats['speed']) / log_heights,
+                }
+            for i, label in enumerate(self.stations):
+                block = pd.DataFrame({name: values[:, i] for name, values in columns.items()})
+                block.insert(0, 'TIMESTAMP', block_starts)
+                rows[label].append(block)
+
+        offset = np.timedelta64(int(self.utc_offset_h * 60), 'm')
+        tables = {}
+        for label in self.stations:
+            df = pd.concat(rows[label], ignore_index=True)
+            df['TIMESTAMP'] = pd.DatetimeIndex(df['TIMESTAMP'].values + offset).to_period(RESOLUTIONS['HH'])
+            full = pd.period_range(df['TIMESTAMP'].min(), df['TIMESTAMP'].max(), freq=RESOLUTIONS['HH'])
+            df = df.set_index('TIMESTAMP').reindex(full).rename_axis('TIMESTAMP').reset_index()
+            for name in ('TA_F_MDS', 'VPD_F_MDS', 'CO2_F_MDS', 'LE_F_MDS', 'H_F_MDS', 'NEE_VUT_REF'):
+                df.insert(df.columns.get_loc(name) + 1, f'{name}_QC', np.where(df[name].notna(), 0.0, np.nan))
+            tables[label] = df
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for label, df in tables.items():
+                stored = df.assign(TIMESTAMP=timestamp_codes(df['TIMESTAMP']))
+                zf.writestr(f'{label}.csv', stored.to_csv(index=False))
+        return tables
+
+    def _fluxmet_add_era(self, df: pd.DataFrame, *, lat: float, lon: float, method) -> pd.DataFrame:
+        '''Add the *_ERA, *_F and *_F_QC columns to a station's half-hourly table.'''
+        hourly = get_dataset('era5').surface_met(
+            lat, lon, t_min=self.start_time, t_max=self.end_time
+        )
+        era = era_halfhourly(hourly, self.utc_offset_h).reindex(df['TIMESTAMP'])
+        era.index = df.index
+        measured = {'TA': 'TA_F_MDS', 'VPD': 'VPD_F_MDS', 'PA': 'PA', 'WS': 'WS', 'SW_IN': None, 'LW_IN': None, 'P': None}
+        df = df.copy()
+        for variable, column in measured.items():
+            obs = df[column] if column is not None else None
+            corrected = debias_era(era[f'{variable}_ERA'], obs, method=method, variable=variable, lat=lat, lon=lon)
+            df[f'{variable}_ERA'] = corrected
+            df[f'{variable}_F'], df[f'{variable}_F_QC'] = fill_from_era(obs, corrected)
+        return df
+
+    def _fluxmet_extras(
+            self, derived_quantities: dict|None, agg_funcs: dict|None, *,
+            despike: str|None, labels: list[str], t_min=None, t_max=None
+    ) -> dict[str, pd.DataFrame]:
+        '''The `derived_quantities` and `agg_funcs` columns of `fluxmet`, indexed by `TIMESTAMP`.'''
+        derived_quantities = derived_quantities or {}
+        if agg_funcs is None:
+            agg_funcs = {name: (name, 'mean') for name in derived_quantities}
+        offset = np.timedelta64(int(self.utc_offset_h * 60), 'm')
+        sample_step = np.timedelta64(int(1000 / self.n_samples), 'ms')
+        parts = {label: [] for label in labels}
+
+        for block_starts, a in self._fluxmet_blocks(despike, t_min=t_min, t_max=t_max):
+            n_blocks, n_records = a['T_2m'].shape[:2]
+            record_times = (block_starts[:, None] + np.arange(n_records) * np.timedelta64(1, 's')).ravel()
+            times = (record_times[:, None] + np.arange(self.n_samples) * sample_step).ravel()
+            timestamp = pd.DatetimeIndex(np.repeat(block_starts + offset, n_records * self.n_samples)).to_period(RESOLUTIONS['HH'])
+            for label in labels:
+                i = self.stations.index(label)
+                frame = {}
+                for name, values in a.items():
+                    column = values[..., i].reshape(n_blocks, -1)
+                    if column.shape[1] == n_records:
+                        column = np.repeat(column, self.n_samples, axis=1)
+                    frame[name] = column.ravel()
+                frame = pd.DataFrame(frame)
+                frame['time'] = times
+                frame['TIMESTAMP'] = timestamp
+                for name, func in derived_quantities.items():
+                    frame[name] = func(frame)
+                parts[label].append(frame.groupby('TIMESTAMP').agg(**agg_funcs))
+
+        return {label: pd.concat(frames) for label, frames in parts.items()}
 
     # --- derived quantities -----------------------------------------------------------------
 
@@ -1498,8 +1834,10 @@ class CWEX:
             force: bool = False
     ) -> list[pathlib.Path]:
         '''
-        Download the reanalysis wind needed by `wake_candidates` for the whole experiment. 
-        Requires the dataset's credentials: see the dataset's class in `eddy.wind.data`.
+        Download the reanalysis data from the specified dataset. Requires the dataset's credentials - 
+        see the corresponding dataset class in `eddy.wind.data`. 
+        For ERA5, also downloads the surface meteorology used by `fluxmet`.
+
 
         Parameters
         ----------
@@ -1527,7 +1865,8 @@ class CWEX:
         window = dict(t_min=self.start_time, t_max=self.end_time)
 
         if isinstance(product, ERA5):
-            return [product.download(lat=float(points.y.mean()), lon=float(points.x.mean()), force=force, **window)]
+            centre = dict(lat=float(points.y.mean()), lon=float(points.x.mean()), force=force, **window)
+            return [product.download(**centre)] + product.download(variables='surface_met', **centre)
 
         paths = []
         for point in points:

@@ -332,7 +332,7 @@ class Reanalysis:
 
 class ERA5(Reanalysis):
     '''
-    ECMWF ERA5 single-level winds, at 10 m and 100 m.
+    ECMWF ERA5 single-level winds, at 10 m and 100 m, and surface meteorology.
 
     **Coverage:** 
         *region:* global
@@ -359,27 +359,38 @@ class ERA5(Reanalysis):
     )
 
     _CDS_DATASET = 'reanalysis-era5-single-levels'
-    _VARIABLES = ('10m_u_component_of_wind', '10m_v_component_of_wind',
-                  '100m_u_component_of_wind', '100m_v_component_of_wind')
+    _VARIABLES = {
+        'wind': ('10m_u_component_of_wind', '10m_v_component_of_wind',
+                 '100m_u_component_of_wind', '100m_v_component_of_wind'),
+        'instant': ('2m_temperature', '2m_dewpoint_temperature', 'surface_pressure',
+                    '10m_u_component_of_wind', '10m_v_component_of_wind'),
+        'accum': ('surface_solar_radiation_downwards', 'surface_thermal_radiation_downwards',
+                  'total_precipitation'),
+    }
+    _FILE_PREFIX = {'wind': 'era5', 'instant': 'era5-instant', 'accum': 'era5-accum'}
 
-    def _data_path(self, lat: float, lon: float, t_min: np.datetime64, t_max: np.datetime64) -> pathlib.Path:
-        '''The data file for a site and window.'''
+    def _data_path(
+            self, lat: float, lon: float, t_min: np.datetime64, t_max: np.datetime64, kind: str = 'wind'
+    ) -> pathlib.Path:
+        '''The data file for a site, window and set of variables.'''
         return self.dir_path / (
-            f'era5_{lat:.3f}_{lon:.3f}_{str(np.datetime64(t_min))[:10]}_{str(np.datetime64(t_max))[:10]}.nc'
+            f'{self._FILE_PREFIX[kind]}_{lat:.3f}_{lon:.3f}_{str(np.datetime64(t_min))[:10]}_{str(np.datetime64(t_max))[:10]}.nc'
         )
 
-    def _find_stored(self, lat: float, lon: float, t_min: np.datetime64, t_max: np.datetime64) -> pathlib.Path:
+    def _find_stored(
+            self, lat: float, lon: float, t_min: np.datetime64, t_max: np.datetime64, kind: str = 'wind'
+    ) -> pathlib.Path:
         '''
         A stored file covering a site and window: the file named for them, or else any stored box
         whose grid (allowing half a cell) and time range cover them.
         '''
-        path = self._data_path(lat, lon, t_min, t_max)
+        path = self._data_path(lat, lon, t_min, t_max, kind)
         if path.exists():
             return path
 
         half_cell = 0.125
         t_min, t_max = np.datetime64(t_min, 's'), np.datetime64(t_max, 's')
-        for candidate in sorted(self.dir_path.glob('era5_*.nc')):
+        for candidate in sorted(self.dir_path.glob(f'{self._FILE_PREFIX[kind]}_*.nc')):
             with Dataset(candidate) as ds:
                 lats = np.ma.getdata(ds['latitude'][:])
                 lons = np.ma.getdata(ds['longitude'][:])
@@ -396,10 +407,11 @@ class ERA5(Reanalysis):
     def download(
             self, *, lat: float, lon: float,
             t_min: np.datetime64, t_max: np.datetime64,
-            margin_deg: float = 0.5, force: bool = False
-    ) -> pathlib.Path:
+            margin_deg: float = 0.5, force: bool = False,
+            variables: Literal['wind', 'surface_met'] = 'wind'
+    ) -> pathlib.Path|list[pathlib.Path]:
         '''
-        Download ERA5 winds for a small box around a site.
+        Download ERA5 winds, or surface meteorology, for a small box around a site.
 
         Parameters
         ----------
@@ -412,22 +424,39 @@ class ERA5(Reanalysis):
             either side - enough to see the neighbours.
         force : bool, optional
             Re-download even if the data exists. Defaults to False.
+        variables : {'wind', 'surface_met'}, optional
+            Which variables to fetch:
+            - 'wind' (default): fetches the 10 m and 100 m wind components, used in `wind`. 
+            - 'surface_met': fetches the variables used in `surface_met`. Fetched as two files (instantaneous and accumulated).
 
         Returns
         -------
-        pathlib.Path
+        pathlib.Path, or list of pathlib.Path for 'surface_met'
         '''
+        if variables == 'surface_met':
+            return [self._download(lat=lat, lon=lon, t_min=t_min, t_max=t_max, margin_deg=margin_deg,
+                                   force=force, kind=kind) for kind in ('instant', 'accum')]
+        if variables != 'wind':
+            raise ValueError(f"Invalid variables '{variables}'. Must be 'wind' or 'surface_met'.")
+        return self._download(lat=lat, lon=lon, t_min=t_min, t_max=t_max, margin_deg=margin_deg,
+                              force=force, kind='wind')
+
+    def _download(
+            self, *, lat: float, lon: float, t_min: np.datetime64, t_max: np.datetime64,
+            margin_deg: float, force: bool, kind: str
+    ) -> pathlib.Path:
+        '''Download one set of variables to its own file.'''
         import cdsapi
 
         self.check_site(lat, lon, t_min=t_min, t_max=t_max)
-        path = self._data_path(lat, lon, t_min, t_max)
+        path = self._data_path(lat, lon, t_min, t_max, kind)
         if path.exists() and not force:
             return path
 
         times = pd.date_range(pd.Timestamp(t_min), pd.Timestamp(t_max), freq='h')
         request = {
             'product_type': ['reanalysis'],
-            'variable': list(self._VARIABLES),
+            'variable': list(self._VARIABLES[kind]),
             'year': sorted({f'{t.year:04d}' for t in times}),
             'month': sorted({f'{t.month:02d}' for t in times}),
             'day': sorted({f'{t.day:02d}' for t in times}),
@@ -462,7 +491,7 @@ class ERA5(Reanalysis):
             Interpolated logarithmically between 10 m and 100 m. 
             Heights above 100 m are held at 100 m, and same for heights below 10 m.
         t_min, t_max : np.datetime64
-            The window, also used to find a stored box covering it. Both are required.
+            The time bounds for the returned data. Both are required.
         time_averaging : str or np.timedelta64 or None, optional
             Bin length for the output. ERA5 is hourly, so bins shorter than an hour are
             interpolated rather than averaged. Defaults to '30m'.
@@ -513,6 +542,62 @@ class ERA5(Reanalysis):
         if return_time:
             return time, direction, speed
         return direction, speed
+
+    def surface_met(self, lat: float, lon: float, *, t_min: np.datetime64, t_max: np.datetime64) -> pd.DataFrame:
+        '''
+        Hourly surface meteorology at a site, taken from the nearest grid cell in the downloaded data.
+        Requires that the data has been downloaded first using `download(variables='surface_met')`.
+
+        Parameters
+        ----------
+        lat, lon : float
+            Site coordinates in degrees.
+        t_min, t_max : np.datetime64
+            The time bounds for the returned data. Returned data
+            contains one hour before and after the requested window, 
+            to allow for interpolating to half-hours.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Surface meteorology data indexed by UTC valid time. Columns are: 
+            - TA (2 m, degrees C)
+            - VPD (hPa)
+            - PA (kPa)
+            - WS (10 m, m s-1)
+            - SW_IN (W m-2)
+            - LW_IN (W m-2)
+            - P (mm)
+
+            P is accumulated for the hour ending at the valid time. 
+            SW_IN and LW_IN are the mean fluxes over the hour ending at the valid time.
+        '''
+        self.check_site(lat, lon, t_min=t_min, t_max=t_max)
+        columns = {}
+        for kind in ('instant', 'accum'):
+            with Dataset(self._find_stored(lat, lon, t_min, t_max, kind)) as ds:
+                time_var = ds['valid_time'] if 'valid_time' in ds.variables else ds['time']
+                time = (np.datetime64('1970-01-01T00:00:00', 's')
+                        + np.ma.getdata(time_var[:]).astype('timedelta64[s]')).astype('datetime64[ns]')
+                i = int(np.argmin(np.abs(np.ma.getdata(ds['latitude'][:]) - lat)))
+                j = int(np.argmin(np.abs(np.ma.getdata(ds['longitude'][:]) - lon)))
+                read = {name: np.ma.filled(ds[name][:, i, j], np.nan).astype(np.float64)
+                        for name in ds.variables if ds[name].ndim == 3}
+            if kind == 'instant':
+                t_c, dew_c = read['t2m'] - 273.15, read['d2m'] - 273.15
+                columns['TA'] = pd.Series(t_c, index=time)
+                columns['VPD'] = pd.Series(
+                    6.112 * (np.exp(17.62 * t_c / (243.12 + t_c)) - np.exp(17.62 * dew_c / (243.12 + dew_c))), index=time)
+                columns['PA'] = pd.Series(read['sp'] / 1000.0, index=time)
+                columns['WS'] = pd.Series(np.hypot(read['u10'], read['v10']), index=time)
+            else:
+                columns['SW_IN'] = pd.Series(read['ssrd'] / 3600.0, index=time)
+                columns['LW_IN'] = pd.Series(read['strd'] / 3600.0, index=time)
+                columns['P'] = pd.Series(read['tp'] * 1000.0, index=time)
+
+        out = pd.DataFrame(columns)
+        window = (out.index >= pd.Timestamp(t_min) - pd.Timedelta(hours=1)) & (out.index <= pd.Timestamp(t_max) + pd.Timedelta(hours=1))
+        return out[window]
 
 
 class WindToolkit(Reanalysis):

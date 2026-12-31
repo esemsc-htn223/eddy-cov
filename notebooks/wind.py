@@ -53,7 +53,7 @@ def _():
     import xyzservices.providers as xyz
     from dotenv import load_dotenv
     load_dotenv()
-    return folium, mo, np, plt
+    return gpd, mo, np, pd, plt
 
 
 @app.cell
@@ -154,7 +154,7 @@ def _(mo):
 @app.cell
 def _(GDF_COUNTRIES, eddy, gdf_fluxnet, gdf_wind, mo, np, plt):
     match_dist = 35_000  # m
-    min_years = 2
+    min_years = 1
 
     gdf_matches = eddy.turbines.ec_neighbours(
         gdf_wind, gdf_fluxnet, 
@@ -167,7 +167,12 @@ def _(GDF_COUNTRIES, eddy, gdf_fluxnet, gdf_wind, mo, np, plt):
         pad = 500000,
         gdf_borders = GDF_COUNTRIES,
         scale_bar = False,
-        figsize = (15, 7)
+        figsize = (15, 7),
+
+        marker_wind = '1',
+        marker_size_wind = 50,
+        #marker_ec = '.',
+        marker_size_ec = 10,
     )
 
     _fig, _ax_hist  = plt.subplots(1,1, figsize = (6,4))
@@ -194,7 +199,13 @@ def _(GDF_COUNTRIES, eddy, gdf_fluxnet, gdf_wind, mo, np, plt):
 
 @app.cell
 def _(gdf_matches):
-    gdf_matches
+    gdf_matches['site_id'].nunique()
+    return
+
+
+@app.cell
+def _(gdf_matches):
+    gdf_matches.to_csv('../out/wind_ec_matches.csv', index = True)
     return
 
 
@@ -261,21 +272,21 @@ def _(GDF_COUNTRIES, eddy, gdf_matches):
 
 
 @app.cell
-async def _(eddy):
-    # site_files = await eddy.flux.data.get_fluxnet_site_dirs(
+def _():
+    # site_files = await eddy.flux.data.get_fluxnet_sites(
     #     gdf_matches['site_id'].unique().tolist(), 
     # )
 
-    site_files = await eddy.flux.data.get_fluxnet_site_dirs(['DE-RuC', 'UK-Gnn'])
+    # site_files = await eddy.flux.data.get_fluxnet_sites(['DE-RuC', 'UK-Gnn'])
 
-    fs_de_ruc = site_files['DE-RuC']
-    fs_uk_gnn = site_files['UK-Gnn']
-    return (fs_de_ruc,)
+    # fs_de_ruc = site_files['DE-RuC']
+    # fs_uk_gnn = site_files['UK-Gnn']
+    return
 
 
 @app.cell
-def _(fs_de_ruc):
-    fs_de_ruc.fluxmet()
+def _():
+    # fs_de_ruc.fluxmet()
     return
 
 
@@ -298,12 +309,25 @@ def _(mo):
     - **Germany**: MaStR
     - **US**: Wind Turbine Database?
     - **UK**: DUKES?
+    - **Gobal**: OSM via [this paper](https://www.nature.com/articles/s41597-020-0469-8)
     """)
     return
 
 
 @app.cell
-def _():
+def _(eddy, gpd):
+    import zipfile
+
+    with zipfile.ZipFile(eddy.turbines.data.TURBINES_DIR / 'uswtdbGeoJSON.zip', 'r') as zip_ref:
+        gdf_uswtdb = gpd.read_file(zip_ref.open('uswtdb_V9_1_20260928.geojson'))
+
+    gdf_uswtdb
+    return (gdf_uswtdb,)
+
+
+@app.cell
+def _(gdf_uswtdb):
+    gdf_uswtdb.plot(markersize = 0.1, alpha = 0.1, figsize = (10,20))
     return
 
 
@@ -350,27 +374,8 @@ def _(eddy, gdf_offset_uk, gdf_wind):
 
 
 @app.cell
-def _(eddy, gdf_wo_matches):
-    m_wo = eddy.turbines.plot.explore_offset_neighbours(
-        gdf_wo_matches, gdf_base = None, simplify_m = 25,
-        colour_wind = 'lightblue'
-    )
-    m_wo.show_in_browser()
-    return
-
-
-@app.cell
-def _(eddy, folium, gdf_wind):
-    _m = gdf_wind.to_crs(eddy.PLOTTING_CRS).explore(
-     tiles = eddy.util.BASEMAP_DEFAULT
-    )
-    # plot a site at 50.797400664303844, 0.13260808955314488
-    _m.add_child(folium.Marker(
-        location = [50.797400664303844, 0.13260808955314488],
-        popup = 'winery',
-        icon = folium.Icon(color = 'red', icon = 'wine-glass', prefix = 'fa')
-    ))
-    _m.show_in_browser()
+def _(eddy, pd):
+    pd.read_excel(eddy.turbines.data.TURBINES_DIR / 'REPD_Publication_Q3_2026.xlsx', sheet_name = 'REPD')
     return
 
 
@@ -575,18 +580,22 @@ def _(cwex):
 
 
 @app.cell
+def _(cwex, wakes):
+    _axs_geom = cwex.plot_wake_geometry(190, 'all', wake_candidates=wakes)
+    _axs_geom
+    return
+
+
+@app.cell
 def _(cwex, mo, plt, wakes):
     _fig, _axs = plt.subplots(4, 1, figsize=(5, 16), subplot_kw={'projection': 'polar'})
 
     [cwex.plot_wake_candidates(
         len(cwex.stations) - _i, wake_candidates = wakes, ax=_axs[_i],
-        colour_by='tke') for _i in range(len(cwex.stations))]
+        colour_by=None) for _i in range(len(cwex.stations))]
     _fig.tight_layout()
 
-    _axs_geom = cwex.plot_wake_geometry(190, 'all', wake_candidates=wakes)
-
     mo.hstack([
-        #_axs_geom,
         _fig
     ], align = 'center', justify = 'space-around')
     return
@@ -598,13 +607,13 @@ def _(cwex):
     wakes_rean = cwex.wake_candidates('all', direction_source = 'era5')
     wakes_rean_anchored = cwex.wake_candidates('all', direction_source = 'era5', anchor_to_tower = True)
     wakes_rean, wakes_rean_anchored
-    return
+    return wakes_rean, wakes_rean_anchored
 
 
-app._unparsable_cell(
-    r"""
+@app.cell
+def _(cwex, mo, np, plt, wakes, wakes_rean, wakes_rean_anchored):
     _fig, _axs = plt.subplots(1, 2, figsize=(12, 6), subplot_kw={'projection': 'polar'})
-    cwex.plot_wake_candidates('NCAR2', wake_candidates = wakes, turbine = 'B2', ax = _axs[0], r_max = )
+    cwex.plot_wake_candidates('NCAR2', wake_candidates = wakes, turbine = 'B2', ax = _axs[0])
     cwex.plot_wake_candidates('NCAR2', wake_candidates = wakes_rean_anchored, turbine = 'B2', ax = _axs[1])
     _axs[0].set_ylim(_axs[1].get_ylim())
     _fig.tight_layout()
@@ -614,14 +623,27 @@ app._unparsable_cell(
         #cwex.plot_wake_geometry(time = _time, wake_candidates = wakes_rean_anchored),
         _fig
     ], align = 'center', justify = 'space-around')
-    """,
-    name="_"
-)
+    return
+
+
+@app.cell
+def _(cwex, wakes):
+    cwex.plot_tke('NCAR1', wake_candidates = wakes)
+    return
 
 
 @app.cell
 def _(cwex):
-    cwex.plot_wake_geometry(0)
+    _i = '1'
+
+    _out = {}
+
+    for _i in range(1, 5):
+        _i = str(_i)
+        _df = cwex.fluxmet(station='NCAR'+_i)['NCAR'+_i]
+
+        _out['NCAR' + _i] = _df['USTAR'].notna().sum()/len(_df)
+    _out
     return
 
 
@@ -644,6 +666,8 @@ def _(mo):
     - could split by tower, though they're not created equal (differing distances from turbines) so this would introduce bias. shouldnt do this.
     - Could split by sample, though this limits what we can calculate from the timeseries. Not practical.
     - Best split is by time.
+        - Test set: all towers, last 10 days (after 1 day gap in data). Hopefully removes tower dependence.
+        - Train/val split via leave-one-out cross val.
 
 
 
@@ -676,23 +700,49 @@ def _(wakes):
 
 
 @app.cell
-def _(cwex):
-    # vars available in CWEX dataset
-    {_var: _vals['dimensions'] for _var, _vals in cwex.metadata.items() if _var != 'time' and 'time' in _vals.get('dimensions', [])}
-    return
-
-
-@app.cell
-def _(cwex):
-    cwex.plot_tke('NCAR1', wake_candidates = True)
-    return
-
-
-@app.cell
 def _(cwex, np):
     _t, _  = cwex.tke(station='NCAR1', wake_candidates = False, return_time=True)
 
     np.isnat(_t).sum(), np.isnan(_t).sum(), _t.shape[0]
+    return
+
+
+@app.cell
+async def _(eddy):
+    df_fluxnet = await eddy.flux.data.load_fluxnet_snapshot()
+
+    df_fluxnet
+    return
+
+
+@app.cell
+async def _(eddy):
+    fs_de_ruc = (await eddy.flux.data.get_fluxnet_sites('DE-RuC'))['DE-RuC']
+    return (fs_de_ruc,)
+
+
+@app.cell
+def _(fs_de_ruc):
+    fs_de_ruc.metadata
+    return
+
+
+@app.cell
+def _(fs_de_ruc):
+    fs_de_ruc.fluxnet_vars()
+    return
+
+
+@app.cell
+def _(fs_de_ruc):
+    df_fm = fs_de_ruc.fluxmet()
+    df_fm
+    return
+
+
+@app.cell
+def _(cwex):
+    cwex.fluxmet()['NCAR1']
     return
 
 
