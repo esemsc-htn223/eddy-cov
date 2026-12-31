@@ -227,4 +227,11 @@ downloader/
 out/
 .ignore/
 
+# Agent files
+AGENTS.md
+GEMINI.md
+CLAUDE.md
+.agents/
+.claude/
+
 *.DS_Store
